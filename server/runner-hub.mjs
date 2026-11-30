@@ -110,8 +110,12 @@ export class RunnerHub {
         normalizePathForCompare(resolve(args.sourceDir)) !==
           normalizePathForCompare(resolve(session.sourceDir))
       ) {
+        const oldShadowId = session.shadowId;
         session.sourceDir = resolve(args.sourceDir);
         session.shadowId = null;
+        if (oldShadowId) {
+          this.store.releaseUnreferencedCleanShadow(oldShadowId);
+        }
       }
     }
 

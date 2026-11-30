@@ -1,14 +1,50 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { open, readdir, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import * as zlib from 'node:zlib';
 
 export const DEFAULT_TAIL_BYTES = 128 * 1024;
 export const FALLBACK_TAIL_BYTES = 512 * 1024;
 const HEAD_META_BYTES = 8 * 1024;
+const MAX_ZST_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const MAX_QUOTA_SCAN_FILES = 16;
 const MAX_THREAD_SCAN_FILES = 160;
 const MAX_META_FALLBACK_FILES = 24;
+
+function isSupportedRolloutFilename(name) {
+  return name.endsWith('.jsonl') || name.endsWith('.jsonl.zst');
+}
+
+function decompressZstBufferAsync(buf) {
+  return new Promise((resolveBuf) => {
+    if (typeof zlib.zstdDecompress !== 'function') {
+      resolveBuf(null);
+      return;
+    }
+    zlib.zstdDecompress(buf, { maxOutputLength: 32 * 1024 * 1024 }, (err, out) => {
+      if (err || !out) resolveBuf(null);
+      else resolveBuf(out);
+    });
+  });
+}
+
+async function readZstRolloutAsync(filePath) {
+  try {
+    const st = await stat(filePath);
+    if (!st.size || st.size > MAX_ZST_COMPRESSED_BYTES) return null;
+    const raw = await readFile(filePath);
+    const out = await decompressZstBufferAsync(raw);
+    if (!out) return null;
+    return {
+      text: out.toString('utf8'),
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function getDefaultCodexSessionsDir() {
   return join(homedir(), '.codex', 'sessions');
@@ -166,6 +202,10 @@ export async function readTailTextAsync(filePath, maxBytes = DEFAULT_TAIL_BYTES)
 }
 
 async function readHeadTextAsync(filePath, maxBytes = HEAD_META_BYTES) {
+  if (filePath.endsWith('.zst')) {
+    const zst = await readZstRolloutAsync(filePath);
+    return zst ? zst.text.slice(0, maxBytes) : '';
+  }
   let fh;
   try {
     fh = await open(filePath, 'r');
@@ -281,7 +321,7 @@ async function listRecentJsonlFilesAsync(sessionsDir, limit = MAX_QUOTA_SCAN_FIL
     for (const ent of entries) {
       if (ent.isDirectory()) {
         subdirs.push(ent.name);
-      } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+      } else if (ent.isFile() && isSupportedRolloutFilename(ent.name)) {
         jsonlFiles.push(ent.name);
       }
     }
@@ -356,6 +396,12 @@ async function findThreadJsonlFileAsync(sessionsDir, threadId) {
 }
 
 async function readParsedTailWithFallback(filePath, tailBytes = DEFAULT_TAIL_BYTES) {
+  if (filePath.endsWith('.zst')) {
+    const zst = await readZstRolloutAsync(filePath);
+    if (!zst) return null;
+    const parsedZst = parseTokenCountFromJsonlText(zst.text, zst.mtimeMs);
+    return { ...parsedZst, mtimeMs: zst.mtimeMs, size: zst.size };
+  }
   const first = await readTailTextAsync(filePath, tailBytes);
   if (!first) return null;
   const parsed = parseTokenCountFromJsonlText(first.text, first.mtimeMs);

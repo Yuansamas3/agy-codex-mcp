@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,7 +10,13 @@ import {
   composeTurnGuidanceHeader,
   evaluateAnchorSync,
 } from './prompt-composer.mjs';
-import { atomicWriteFileSync, buildAugmentedEnv, redactSecrets } from './security.mjs';
+import {
+  atomicWriteFileSync,
+  buildAugmentedEnv,
+  getCodexBundledToolDirs,
+  normalizePathForCompare,
+  redactSecrets,
+} from './security.mjs';
 import {
   computeShadowDiff,
   createShadowCopyAsync,
@@ -18,6 +24,7 @@ import {
   verifySourceUntouched,
 } from './shadow-engine.mjs';
 import {
+  normalizeContextUsage,
   normalizePermissions,
   permissionsFromSandbox,
   permissionsToSandbox,
@@ -123,7 +130,17 @@ export function buildCodexArgs({
 
   const commonFlags = ['--skip-git-repo-check', '--json'];
   if (cleanCodexConfig !== false) {
-    commonFlags.push('--ignore-user-config');
+    commonFlags.push(
+      '--ignore-user-config',
+      '-c',
+      'features.apps=false',
+      '-c',
+      'features.plugins=false',
+      '-c',
+      'features.skip_host_skill_discovery=true',
+      '-c',
+      'suppress_unstable_features_warning=true'
+    );
     if (process.platform === 'win32' && !direct && windowsSandbox) {
       commonFlags.push('-c', `windows.sandbox="${windowsSandbox}"`);
     }
@@ -336,9 +353,34 @@ export class CodexRunner {
         }
         if (localAppData) {
           pushCandidate(join(localAppData, 'Programs', 'codex', 'codex.exe'));
+          // 2. Codex Desktop unpacked user-space CLI binaries (`%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe`)
+          const unpackedRoot = join(localAppData, 'OpenAI', 'Codex', 'bin');
+          try {
+            if (existsSync(unpackedRoot)) {
+              const entries = readdirSync(unpackedRoot, { withFileTypes: true });
+              const unpackedHits = [];
+              for (const ent of entries) {
+                if (!ent.isDirectory()) continue;
+                const candExe = join(unpackedRoot, ent.name, 'codex.exe');
+                if (existsSync(candExe)) {
+                  let mtimeMs = 0;
+                  try {
+                    mtimeMs = statSync(candExe).mtimeMs || 0;
+                  } catch {
+                    mtimeMs = 0;
+                  }
+                  unpackedHits.push({ candExe, mtimeMs });
+                }
+              }
+              unpackedHits.sort((a, b) => b.mtimeMs - a.mtimeMs);
+              for (const h of unpackedHits) pushCandidate(h.candExe);
+            }
+          } catch {
+            // ignore
+          }
         }
 
-        // 2. Microsoft Store `OpenAI.Codex` package (`WindowsApps\...\codex.exe`)
+        // 3. Microsoft Store `OpenAI.Codex` package (`WindowsApps\...\codex.exe`)
         try {
           const { stdout } = await execFileAsync(
             'powershell.exe',
@@ -525,6 +567,7 @@ export class CodexRunner {
 
     if (type === 'turn.started') {
       this._clearColdStartTimer(job.id);
+      job._lastTransientError = '';
       this._setStage(job, 'executing', '思考与执行中');
       this.store.appendJobEvent(job, 'system', '开始推理与执行...', evt);
       return;
@@ -532,6 +575,7 @@ export class CodexRunner {
 
     if (type === 'turn.completed') {
       this._clearColdStartTimer(job.id);
+      job._lastTransientError = '';
       if (evt.usage) job.usage = evt.usage;
       this.store.scheduleSave();
       return;
@@ -539,7 +583,13 @@ export class CodexRunner {
 
     if (type === 'turn.failed' || type === 'error') {
       this._clearColdStartTimer(job.id);
-      const msg = evt.error?.message || evt.message || JSON.stringify(evt);
+      const msg = String(evt.error?.message || evt.message || JSON.stringify(evt)).trim();
+      if (type === 'error' && /^Reconnecting\.\.\.\s*\d+\/\d+/i.test(msg)) {
+        job._lastTransientError = msg;
+        this._setStage(job, 'executing', '网络波动重连中...');
+        this.store.appendJobEvent(job, 'system', `网络波动自动重连: ${msg}`, evt);
+        return;
+      }
       job.error = msg;
       this.store.appendJobEvent(job, 'error', `执行异常: ${msg}`, evt);
       return;
@@ -549,6 +599,22 @@ export class CodexRunner {
       this._clearColdStartTimer(job.id);
       const item = evt.item;
       if (!item || typeof item !== 'object') return;
+
+      if (item.type === 'error') {
+        const msg = String(item.message || item.error?.message || '').trim();
+        if (!msg || /^Under-development features enabled:/i.test(msg)) return;
+        if (/^Reconnecting\.\.\.\s*\d+\/\d+/i.test(msg)) {
+          job._lastTransientError = msg;
+          this._setStage(job, 'executing', '网络波动重连中...');
+          this.store.appendJobEvent(job, 'system', `网络波动自动重连: ${msg}`, evt);
+          return;
+        }
+        job.error = msg;
+        this.store.appendJobEvent(job, 'error', `执行异常: ${msg}`, evt);
+        return;
+      }
+
+      job._lastTransientError = '';
 
       if (item.type === 'reasoning') {
         if (type === 'item.started') {
@@ -682,6 +748,7 @@ export class CodexRunner {
         : null;
 
     // Prevent concurrent or still-stopping child processes on same session, same shadow, or same direct sourceDir
+    const normAbsSource = normalizePathForCompare(absSourceDir);
     const liveStopping = Array.from(this.runningJobs.keys())
       .map((id) => this.store.getJob(id))
       .find(
@@ -689,7 +756,7 @@ export class CodexRunner {
           j &&
           ((session && j.sessionId === session.id) ||
             (reusableShadow && j.shadowId === reusableShadow.id) ||
-            (isDirect && j.directMode && j.sourceDir === absSourceDir))
+            (isDirect && j.directMode && normalizePathForCompare(j.sourceDir) === normAbsSource))
       );
     if (liveStopping) {
       throw new Error(
@@ -702,7 +769,7 @@ export class CodexRunner {
         j.status === 'running' &&
         ((session && j.sessionId === session.id) ||
           (reusableShadow && j.shadowId === reusableShadow.id) ||
-          (isDirect && j.directMode && j.sourceDir === absSourceDir))
+          (isDirect && j.directMode && normalizePathForCompare(j.sourceDir) === normAbsSource))
     );
     if (busyJob) {
       throw new Error(
@@ -836,9 +903,27 @@ export class CodexRunner {
     controller,
     _overrideCommand,
   }) {
+    const hadPriorThread = Boolean(session.codexThreadId);
+    const prevAnchorSnapshot = session.anchorState ? { ...session.anchorState } : null;
+    const rollbackUncommittedFirstTurn = () => {
+      if (!hadPriorThread && session) {
+        const hasAnyAssistantReply = Array.isArray(session.messages)
+          ? session.messages.some((m) => m && m.role === 'assistant')
+          : false;
+        if (!hasAnyAssistantReply) {
+          session.codexThreadId = null;
+          if (prevAnchorSnapshot) {
+            session.anchorState = prevAnchorSnapshot;
+          }
+        }
+      }
+    };
+
     const finishFailure = (errMsg) => {
       this._clearColdStartTimer(job.id);
       this.runningJobs.delete(job.id);
+      delete job._lastTransientError;
+      rollbackUncommittedFirstTurn();
       job.finishedAt = Date.now();
       if (job.status === 'aborted' || controller.signal.aborted) {
         job.status = 'aborted';
@@ -1002,7 +1087,12 @@ export class CodexRunner {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         detached: process.platform !== 'win32',
-        env: buildAugmentedEnv(process.env, this.store.getExtraPath(), { NO_COLOR: '1' }),
+        env: buildAugmentedEnv(
+          process.env,
+          this.store.getExtraPath(),
+          { NO_COLOR: '1' },
+          getCodexBundledToolDirs(execPath)
+        ),
       });
     } catch (err) {
       finishFailure(`拉起 Codex CLI 失败: ${err.message}`);
@@ -1135,8 +1225,11 @@ export class CodexRunner {
 
       job.exitCode = code;
       job.finishedAt = Date.now();
+      const transientErr = job._lastTransientError || '';
+      delete job._lastTransientError;
 
       if (job.status === 'aborted' || controller.signal.aborted) {
+        rollbackUncommittedFirstTurn();
         job.status = 'aborted';
         job.stage = 'aborted';
         job.stageLabel = '已中止';
@@ -1151,6 +1244,7 @@ export class CodexRunner {
           jobId: job.id,
         });
       } else if (timedOutColdStart) {
+        rollbackUncommittedFirstTurn();
         job.status = 'failed';
         job.stage = 'failed';
         job.stageLabel = '冷启动超时';
@@ -1160,6 +1254,7 @@ export class CodexRunner {
           jobId: job.id,
         });
       } else if (code === 0) {
+        job.error = null;
         job.status = 'completed';
         job.stage = 'completed';
         job.stageLabel = '已完成';
@@ -1173,11 +1268,12 @@ export class CodexRunner {
           usage: job.usage,
         });
       } else {
+        rollbackUncommittedFirstTurn();
         job.status = 'failed';
         job.stage = 'failed';
         job.stageLabel = '执行失败';
         job.error = redactSecrets(
-          (job.error || stderrText || `codex 退出码 ${code}`).trim(),
+          (job.error || transientErr || stderrText || `codex 退出码 ${code}`).trim(),
           this.store.getKnownSecrets()
         ).slice(0, 1000);
         this.store.appendJobEvent(job, 'error', `执行失败 (exit ${code}): ${job.error.slice(0, 260)}`);
@@ -1198,6 +1294,30 @@ export class CodexRunner {
           }
         } catch {
           // best-effort local quota/context snapshot refresh
+        }
+      }
+      if (!session.contextUsage && code === 0 && job.usage && typeof job.usage === 'object') {
+        const defaults = readCodexUserDefaults();
+        const maxTokens = Number(defaults.modelContextWindows?.[effectiveModel]) || 0;
+        const inputTokens = Math.max(0, Math.round(Number(job.usage.input_tokens) || 0));
+        const outputTokens = Math.max(0, Math.round(Number(job.usage.output_tokens) || 0));
+        const cachedTokens = Math.max(0, Math.round(Number(job.usage.cached_input_tokens) || 0));
+        const reasoningTokens = Math.max(
+          0,
+          Math.round(Number(job.usage.reasoning_output_tokens) || 0)
+        );
+        const fallbackCtx = normalizeContextUsage({
+          usedTokens: inputTokens + outputTokens,
+          inputTokens,
+          outputTokens,
+          cachedTokens,
+          reasoningTokens,
+          maxTokens,
+          source: 'codex-turn-usage',
+          updatedAt: Date.now(),
+        });
+        if (fallbackCtx) {
+          session.contextUsage = fallbackCtx;
         }
       }
 
@@ -1272,6 +1392,14 @@ export class CodexRunner {
       '-c',
       'approval_policy="never"',
       '-c',
+      'features.apps=false',
+      '-c',
+      'features.plugins=false',
+      '-c',
+      'features.skip_host_skill_discovery=true',
+      '-c',
+      'suppress_unstable_features_warning=true',
+      '-c',
       'features.shell_tool=false',
       '-c',
       'features.unified_exec=false',
@@ -1298,7 +1426,12 @@ export class CodexRunner {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         detached: process.platform !== 'win32',
-        env: buildAugmentedEnv(process.env, this.store.getExtraPath(), { NO_COLOR: '1' }),
+        env: buildAugmentedEnv(
+          process.env,
+          this.store.getExtraPath(),
+          { NO_COLOR: '1' },
+          getCodexBundledToolDirs(bin.path)
+        ),
       });
 
       const timer = setTimeout(() => {

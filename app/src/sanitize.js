@@ -50,7 +50,7 @@ export function renderMarkdown(md) {
   const safeInput = esc(md);
   const nonce = generateNonce(safeInput);
   const blocks = [];
-  const safe = safeInput.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+  const safe = safeInput.replace(/```([^\r\n`]*)\r?\n([\s\S]*?)```/g, (_, _lang, code) => {
     const idx = blocks.length;
     blocks.push(`<pre><code>${code}</code></pre>`);
     return `SD_BLK_${nonce}_${idx}_END`;

@@ -25,9 +25,11 @@ import {
 import {
   assertRealPathInsideRoot,
   buildAugmentedEnv,
+  getCodexBundledToolDirs,
   isSameEndpointHost,
   isSameOrInsideRealPath,
   lstatNoThrow,
+  normalizePathForCompare,
   realpathNative,
   redactSecrets,
 } from './security.mjs';
@@ -404,7 +406,7 @@ function runDirectCommandAsync(workDir, args, signal, extraPath = '') {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       detached: !isWin,
-      env: buildAugmentedEnv(process.env, extraPath, { NO_COLOR: '1' }),
+      env: buildAugmentedEnv(process.env, extraPath, { NO_COLOR: '1' }, getCodexBundledToolDirs()),
     });
 
     let stdout = '';
@@ -718,7 +720,23 @@ export function executeShadowTool(workDir, sandbox, name, rawArgs) {
       const newText = String(args.new_text ?? '');
       if (!oldText) return { ok: false, error: 'old_text 不能为空' };
       const cur = readFileSync(absPath, 'utf8');
-      const count = cur.split(oldText).length - 1;
+      let targetOld = oldText;
+      let targetNew = newText;
+      let count = cur.split(targetOld).length - 1;
+      if (
+        count === 0 &&
+        cur.includes('\r\n') &&
+        !oldText.includes('\r\n') &&
+        oldText.includes('\n')
+      ) {
+        const crlfOld = oldText.replace(/\n/g, '\r\n');
+        const crlfCount = cur.split(crlfOld).length - 1;
+        if (crlfCount > 0) {
+          targetOld = crlfOld;
+          targetNew = newText.replace(/\r?\n/g, '\r\n');
+          count = crlfCount;
+        }
+      }
       if (count === 0) {
         return { ok: false, error: `未在 ${relPosix} 中找到指定的 old_text 片段` };
       }
@@ -729,8 +747,8 @@ export function executeShadowTool(workDir, sandbox, name, rawArgs) {
         };
       }
       const next = args.replace_all
-        ? cur.split(oldText).join(newText)
-        : cur.replace(oldText, () => newText);
+        ? cur.split(targetOld).join(targetNew)
+        : cur.replace(targetOld, () => targetNew);
       writeFileSync(absPath, next, 'utf8');
       return { ok: true, path: relPosix, replacements: args.replace_all ? count : 1 };
     }
@@ -1302,12 +1320,13 @@ export class OpenAiRunner {
         ? existingShadow
         : null;
 
+    const normAbsSource = normalizePathForCompare(absSourceDir);
     const busyJob = this.store.state.jobs.find(
       (j) =>
         j.status === 'running' &&
         ((session && j.sessionId === session.id) ||
           (reusableShadow && j.shadowId === reusableShadow.id) ||
-          (isDirect && j.directMode && j.sourceDir === absSourceDir))
+          (isDirect && j.directMode && normalizePathForCompare(j.sourceDir) === normAbsSource))
     );
     if (busyJob) {
       throw new Error(

@@ -6,7 +6,7 @@ import {
 import { z } from 'zod/v4';
 import { esc, isImageAvatar, renderMarkdown } from './sanitize.js';
 
-const app = new App({ name: 'sidedesk', version: '0.1.0' }, {});
+const app = new App({ name: 'sidedesk', version: '0.1.2' }, {});
 
 const API_PLATFORM_PRESETS = {
   deepseek: {
@@ -441,7 +441,7 @@ function normalizePermsClient(p, fallbackSandbox = 'workspace-write') {
     fallbackSandbox === 'turbo-direct'
       ? { ...PRESET_TURBO }
       : fallbackSandbox === 'read-only'
-        ? { fileScope: 'read-only', commandPolicy: 'disabled', networkPolicy: 'deny' }
+        ? { fileScope: 'read-only', commandPolicy: 'auto', networkPolicy: 'deny' }
         : { ...PRESET_SAFE };
   if (!p || typeof p !== 'object') return base;
   return {
@@ -1617,7 +1617,7 @@ function renderStationView(st) {
     messages
       .map(
         (m) =>
-          `${m.id}:${jobDetails[m.jobId]?.status || ''}:${filterMeaningfulEvents(jobDetails[m.jobId]?.events).length}:${jobDetails[m.jobId]?.diffSummary?.stats?.totalFiles || 0}:${jobDetails[m.jobId]?.directMode ? 1 : 0}:${jobDetails[m.jobId]?.directSummary?.changedCount || 0}`
+          `${m.id}:${m.text?.length || 0}:${jobDetails[m.jobId]?.status || ''}:${filterMeaningfulEvents(jobDetails[m.jobId]?.events).length}:${jobDetails[m.jobId]?.diffSummary?.stats?.totalFiles || 0}:${jobDetails[m.jobId]?.sourceIntegrity?.untouched === false ? 1 : 0}:${jobDetails[m.jobId]?.directMode ? 1 : 0}:${jobDetails[m.jobId]?.directSummary?.changedCount || 0}`
       )
       .join(','),
     hostCaps.message ? 'm1' : 'm0',
@@ -1846,8 +1846,9 @@ function renderStationView(st) {
     if (replyBox) {
       if (activeRun.liveReply) {
         replyBox.classList.remove('hidden');
-        if (replyBox.dataset.len !== String(activeRun.liveReply.length)) {
-          replyBox.dataset.len = String(activeRun.liveReply.length);
+        const liveSig = `${activeRun.liveReply.length}:${activeRun.liveReply.slice(0, 16)}:${activeRun.liveReply.slice(-32)}`;
+        if (replyBox.dataset.sig !== liveSig) {
+          replyBox.dataset.sig = liveSig;
           replyBox.innerHTML = renderMarkdown(activeRun.liveReply);
         }
       } else {

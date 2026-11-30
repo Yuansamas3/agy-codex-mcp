@@ -5,14 +5,17 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
+  assertRealPathInsideRoot,
   atomicWriteFileSync,
   isSafeBitmapDataUrl,
   isSameEndpointHost,
+  normalizePathForCompare,
   redactSecrets,
 } from './security.mjs';
 
@@ -228,6 +231,7 @@ export function readCodexUserDefaults() {
     windowsSandbox: '',
     models: [],
     modelReasoningLevels: {},
+    modelContextWindows: {},
   };
   const cfgPath = join(homedir(), '.codex', 'config.toml');
   try {
@@ -283,6 +287,14 @@ export function readCodexUserDefaults() {
         }
         if (!defaults.modelReasoningLevels[slug]) {
           defaults.modelReasoningLevels[slug] = [...DEFAULT_REASONING_LEVELS];
+        }
+        const rawCw = Number(item?.context_window || item?.max_context_window) || 0;
+        if (rawCw > 0) {
+          const effPct = Number(item?.effective_context_window_percent);
+          defaults.modelContextWindows[slug] =
+            Number.isFinite(effPct) && effPct > 0 && effPct <= 100
+              ? Math.round((rawCw * effPct) / 100)
+              : Math.round(rawCw);
         }
       }
       defaults.models = Array.from(slugs);
@@ -565,6 +577,46 @@ export class SideDeskStore {
         }
       }
 
+      // Self-heal broken Turn-1 sessions where codexThreadId was recorded before Turn 1 failed/aborted
+      // with zero assistant replies (prevents dead thread lock-in on subsequent manual retries).
+      for (const sess of st.sessions) {
+        if (sess.codexThreadId) {
+          const msgs = Array.isArray(sess.messages) ? sess.messages : [];
+          const hasAssistant = msgs.some((m) => m && m.role === 'assistant');
+          const hadFailedFirstTurn =
+            msgs.length > 0 &&
+            st.jobs.some(
+              (j) =>
+                j &&
+                j.sessionId === sess.id &&
+                (j.status === 'failed' || j.status === 'aborted')
+            );
+          if (!hasAssistant && hadFailedFirstTurn) {
+            sess.codexThreadId = null;
+            sess.anchorState = normalizeAnchorState(null, Boolean(sess.inheritedSummary?.summary));
+            dirty = true;
+          }
+        }
+      }
+
+      // Sweep orphan unreferenced zero-change shadows left behind by failed/aborted jobs
+      const referencedShadowIds = new Set(st.sessions.map((s) => s?.shadowId).filter(Boolean));
+      for (const sh of st.shadows) {
+        if (
+          sh &&
+          sh.status === 'active' &&
+          !sh.hasChanges &&
+          !referencedShadowIds.has(sh.id) &&
+          st.jobs.some((j) => j && j.shadowId === sh.id) &&
+          !st.jobs.some((j) => j && j.shadowId === sh.id && j.status === 'completed')
+        ) {
+          this._removeShadowDirSafe(sh);
+          sh.status = 'discarded';
+          sh.updatedAt = Date.now();
+          dirty = true;
+        }
+      }
+
       if (dirty) {
         this._writeSync(st);
       }
@@ -581,6 +633,39 @@ export class SideDeskStore {
     return this.state.personas
       .map((p) => String(p?.apiKey || '').trim())
       .filter((k) => k.length >= 6);
+  }
+
+  _removeShadowDirSafe(shadow) {
+    if (!shadow?.workDir) return;
+    try {
+      const shadowRoot = dirname(shadow.workDir);
+      const checked = assertRealPathInsideRoot(this.shadowsDir, shadowRoot, {
+        allowMissingLeaf: true,
+        rejectSymlink: true,
+        label: '影子存储目录',
+      });
+      if (checked.exists) {
+        rmSync(checked.absPath, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  releaseUnreferencedCleanShadow(shadowId) {
+    if (!shadowId) return false;
+    const sh = this.getShadow(shadowId);
+    if (!sh || sh.status === 'discarded' || sh.hasChanges) return false;
+    const stillUsedBySession = this.state.sessions.some((s) => s && s.shadowId === shadowId);
+    const stillUsedByJob = this.state.jobs.some(
+      (j) => j && j.shadowId === shadowId && j.status === 'running'
+    );
+    if (stillUsedBySession || stillUsedByJob) return false;
+    this._removeShadowDirSafe(sh);
+    sh.status = 'discarded';
+    sh.updatedAt = Date.now();
+    this.scheduleSave();
+    return true;
   }
 
   _pruneState(st) {
@@ -617,6 +702,13 @@ export class SideDeskStore {
       const active = st.shadows.filter((s) => s && s.status === 'active' && s.hasChanges);
       const others = st.shadows.filter((s) => !(s && s.status === 'active' && s.hasChanges));
       const keepOthers = Math.max(0, 40 - active.length);
+      const evicted = others.slice(0, Math.max(0, others.length - keepOthers));
+      const sessShadows = new Set((st.sessions || []).map((s) => s?.shadowId).filter(Boolean));
+      for (const oldSh of evicted) {
+        if (oldSh && !sessShadows.has(oldSh.id)) {
+          this._removeShadowDirSafe(oldSh);
+        }
+      }
       st.shadows = [...others.slice(-keepOthers), ...active];
     }
     if (Array.isArray(st.backups) && st.backups.length > 40) {
@@ -1014,6 +1106,9 @@ export class SideDeskStore {
     if (this.state.drafts && this.state.drafts[sessionId]) {
       delete this.state.drafts[sessionId];
     }
+    if (removed?.shadowId) {
+      this.releaseUnreferencedCleanShadow(removed.shadowId);
+    }
     this.flush();
     return removed;
   }
@@ -1134,9 +1229,10 @@ export class SideDeskStore {
   }
 
   getLatestUndoableBackup(sourceDir = '') {
+    const normTarget = sourceDir ? normalizePathForCompare(sourceDir) : '';
     for (let i = this.state.backups.length - 1; i >= 0; i--) {
       const b = this.state.backups[i];
-      if (!b.undone && (!sourceDir || b.sourceDir === sourceDir)) {
+      if (!b.undone && (!normTarget || normalizePathForCompare(b.sourceDir) === normTarget)) {
         return b;
       }
     }

@@ -330,7 +330,7 @@ const PermissionsSchema = z
 
 const server = new McpServer({
   name: 'sidedesk',
-  version: '0.1.0',
+  version: '0.1.2',
 });
 
 // 1. Register MCP App HTML resource

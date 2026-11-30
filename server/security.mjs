@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
+  existsSync,
   lstatSync,
+  readdirSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -262,13 +265,76 @@ export function parseExtraPathEntries(extraPath = '', platform = process.platfor
   return out;
 }
 
+let _cachedCodexBinToolDirs = null;
+let _cachedCodexBinAt = 0;
+
+/**
+ * Discovers auxiliary tool directories shipped alongside OpenAI Codex Desktop / CLI on Windows
+ * (such as bundled `rg.exe` ripgrep and `codex-code-mode-host.exe` under `%LOCALAPPDATA%\OpenAI\Codex\bin\*`).
+ * Appended at the TAIL of PATH so user-installed tools always take precedence.
+ */
+export function getCodexBundledToolDirs(codexBinPath = '') {
+  const dirs = [];
+  if (codexBinPath) {
+    try {
+      const binDir = dirname(resolve(codexBinPath));
+      if (binDir && existsSync(binDir)) dirs.push(binDir);
+    } catch {
+      // ignore
+    }
+  }
+  if (process.platform === 'win32') {
+    const now = Date.now();
+    if (!_cachedCodexBinToolDirs || now - _cachedCodexBinAt > 60_000) {
+      const scanned = [];
+      const localBinRoot = join(process.env.LOCALAPPDATA || '', 'OpenAI', 'Codex', 'bin');
+      try {
+        if (localBinRoot && existsSync(localBinRoot)) {
+          const entries = readdirSync(localBinRoot, { withFileTypes: true });
+          const subdirs = [];
+          for (const ent of entries) {
+            if (!ent.isDirectory()) continue;
+            const full = join(localBinRoot, ent.name);
+            if (existsSync(join(full, 'rg.exe')) || existsSync(join(full, 'codex.exe'))) {
+              let mtimeMs = 0;
+              try {
+                mtimeMs = statSync(full).mtimeMs || 0;
+              } catch {
+                mtimeMs = 0;
+              }
+              subdirs.push({ full, mtimeMs });
+            }
+          }
+          subdirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          for (const item of subdirs) scanned.push(item.full);
+        }
+      } catch {
+        // ignore
+      }
+      _cachedCodexBinToolDirs = scanned;
+      _cachedCodexBinAt = now;
+    }
+    for (const d of _cachedCodexBinToolDirs) {
+      if (!dirs.includes(d)) dirs.push(d);
+    }
+  }
+  return dirs;
+}
+
 /**
  * Builds a clean child-process environment with:
  *  1. User-configured `extraPath` directories prepended first (highest priority);
  *  2. Current Node.js binary directory (`dirname(process.execPath)`) guaranteed in PATH;
- *  3. Single canonical `Path`/`PATH` key (no duplicate case-variant collisions on Windows).
+ *  3. Existing system PATH preserved in order;
+ *  4. Optional `fallbackDirs` (e.g. bundled `rg.exe` dir) appended at the end;
+ *  5. Single canonical `Path`/`PATH` key (no duplicate case-variant collisions on Windows).
  */
-export function buildAugmentedEnv(baseEnv = process.env, extraPath = '', extraVars = {}) {
+export function buildAugmentedEnv(
+  baseEnv = process.env,
+  extraPath = '',
+  extraVars = {},
+  fallbackDirs = []
+) {
   const env = { ...(baseEnv || {}) };
   const isWin = process.platform === 'win32';
   const pathSep = isWin ? ';' : delimiter || ':';
@@ -295,6 +361,9 @@ export function buildAugmentedEnv(baseEnv = process.env, extraPath = '', extraVa
   const autoNode = getAutoNodeDir();
   if (autoNode) pushUnique(autoNode);
   for (const p of existingRaw.split(pathSep)) pushUnique(p);
+  if (Array.isArray(fallbackDirs)) {
+    for (const p of fallbackDirs) pushUnique(p);
+  }
 
   env[primaryKey] = merged.join(pathSep);
   if (extraVars && typeof extraVars === 'object') {

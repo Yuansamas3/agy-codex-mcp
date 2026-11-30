@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as zlib from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { esc, isImageAvatar, renderMarkdown } from '../app/src/sanitize.js';
@@ -1919,7 +1920,172 @@ try {
   }
   pass('8. v0.1.1 自审加固全套断言（全局附加 PATH + 自动补 Node 路径 / $& 字面替换 / bin 脚本保留 / 副本内 commit 防隐身 / 撤销防覆盖手动编辑 / 跨域名防旧 Key 泄漏）');
 
-  console.log('\n🎉 ALL SIDEDESK v0.1.1 BACKEND + QUOTA + RED-TEAM E2E TESTS PASSED!');
+  // =========================================================================
+  // 9. v0.1.2 Debug & Maintenance Hardening Assertions
+  // =========================================================================
+  {
+    // 9a: Clean Codex startup disables cloud apps/plugins routing discovery & host skill bloat
+    const cleanArgs = buildCodexArgs({
+      isDirect: false,
+      isResume: false,
+      workDir: sourceDir,
+      effectiveModel: 'gpt-6.2-sol',
+      effectiveEffort: 'high',
+      cleanCodexConfig: true,
+      devInst: 'clean',
+      lastMsgFile: join(rootTmp, 'lm_clean_v012.txt'),
+    });
+    assert.ok(cleanArgs.includes('features.apps=false'));
+    assert.ok(cleanArgs.includes('features.plugins=false'));
+    assert.ok(cleanArgs.includes('features.skip_host_skill_discovery=true'));
+    assert.ok(cleanArgs.includes('suppress_unstable_features_warning=true'));
+
+    const uncleanedArgs = buildCodexArgs({
+      isDirect: false,
+      isResume: false,
+      workDir: sourceDir,
+      effectiveModel: 'gpt-6.2-sol',
+      effectiveEffort: 'high',
+      cleanCodexConfig: false,
+      devInst: 'uncleaned',
+      lastMsgFile: join(rootTmp, 'lm_dirty_v012.txt'),
+    });
+    assert.equal(uncleanedArgs.includes('features.apps=false'), false);
+
+    // 9b: Transient Reconnecting... X/5 followed by exit 0 clears job.error;
+    //     Failed Turn 1 rolls back uncommitted session.codexThreadId
+    const reconScript = [
+      'const lines = [',
+      '  JSON.stringify({ type: "thread.started", thread_id: "th-recon-ok-01" }),',
+      '  JSON.stringify({ type: "turn.started" }),',
+      '  JSON.stringify({ type: "error", message: "Reconnecting... 1/5 (workspace routing discovery failed)" }),',
+      '  JSON.stringify({ type: "item.completed", item: { type: "error", message: "Under-development features enabled: skip_host_skill_discovery" } }),',
+      '  JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Recovered cleanly!" } }),',
+      '  JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1200, cached_input_tokens: 800, output_tokens: 20, reasoning_output_tokens: 0 } })',
+      '];',
+      'for (const l of lines) console.log(l);',
+      'process.exit(0);',
+    ].join('\n');
+    const { job: reconJob, session: reconSess } = hub.codex.startJob({
+      sourceDir,
+      prompt: 'test reconnect recovery',
+      persona: store.getPersona('codex-default'),
+      sandbox: 'turbo-direct',
+      _overrideCommand: { command: process.execPath, args: ['-e', reconScript] },
+    });
+    const reconDone = await hub.waitForJob(reconJob.id, 15);
+    assert.equal(reconDone.status, 'completed');
+    assert.equal(reconDone.error, null, 'Transient Reconnecting notice must not remain in job.error after recovery');
+    assert.equal(reconSess.codexThreadId, 'th-recon-ok-01');
+
+    const failTurn1Script = [
+      'console.log(JSON.stringify({ type: "thread.started", thread_id: "th-dead-turn1" }));',
+      'console.log(JSON.stringify({ type: "error", message: "Reconnecting... 5/5 (workspace routing discovery failed)" }));',
+      'process.exit(1);',
+    ].join('\n');
+    const { job: deadT1Job, session: deadT1Sess } = hub.codex.startJob({
+      sourceDir,
+      prompt: 'test turn 1 failure rollback',
+      persona: store.getPersona('codex-default'),
+      sandbox: 'turbo-direct',
+      _overrideCommand: { command: process.execPath, args: ['-e', failTurn1Script] },
+    });
+    const deadT1Done = await hub.waitForJob(deadT1Job.id, 15);
+    assert.equal(deadT1Done.status, 'failed');
+    assert.match(deadT1Done.error, /workspace routing discovery failed/);
+    assert.equal(
+      deadT1Sess.codexThreadId,
+      null,
+      'Failed Turn 1 with zero assistant replies must roll back session.codexThreadId to null'
+    );
+
+    // Self-heal on store reload if state.json had a dangling Turn-1 codexThreadId
+    deadT1Sess.codexThreadId = 'th-stale-dangling';
+    store.flush();
+    const reloadedCheck = new SideDeskStore(dataDir);
+    assert.equal(reloadedCheck.getSession(deadT1Sess.id)?.codexThreadId, null);
+
+    // 9c: CodexQuotaReader natively reads `.jsonl.zst` zstd-compressed rollout archives
+    if (typeof zlib.zstdCompressSync === 'function') {
+      const zstSessionsDir = join(rootTmp, 'zst_sessions', '2026', '11', '22');
+      mkdirSync(zstSessionsDir, { recursive: true });
+      const zstThreadId = '01a202ed-zstd-test-thread';
+      const zstPayload = [
+        JSON.stringify({ type: 'session_meta', payload: { id: zstThreadId } }),
+        JSON.stringify({
+          timestamp: '2026-11-22T20:10:00.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: {
+                input_tokens: 64000,
+                cached_input_tokens: 48000,
+                output_tokens: 2000,
+                reasoning_output_tokens: 500,
+                total_tokens: 66000,
+              },
+              model_context_window: 475000,
+            },
+            rate_limits: {
+              limit_id: 'codex',
+              plan_type: 'plus',
+              primary: { used_percent: 15, window_minutes: 300, resets_at: 1899999999 },
+              secondary: { used_percent: 30, window_minutes: 10080, resets_at: 1899999999 },
+            },
+          },
+        }),
+      ].join('\n');
+      writeFileSync(
+        join(zstSessionsDir, `rollout-2026-11-22-${zstThreadId}.jsonl.zst`),
+        zlib.zstdCompressSync(Buffer.from(zstPayload, 'utf8'))
+      );
+      const zstReader = new CodexQuotaReader({ sessionsDir: join(rootTmp, 'zst_sessions') });
+      const zstQuota = await zstReader.getQuota({ force: true, forceLive: false });
+      assert.equal(zstQuota.available, true);
+      assert.equal(zstQuota.primary.remainingPercent, 85);
+      const zstCtx = await zstReader.getThreadContextUsage(zstThreadId, { force: true });
+      assert.ok(zstCtx);
+      assert.equal(zstCtx.usedTokens, 66000);
+      assert.equal(zstCtx.maxTokens, 475000);
+    }
+
+    // 9d: OpenAI edit_file CRLF (\r\n) transparent multi-line replacement + CRLF preservation
+    const crlfDir = join(rootTmp, 'crlf_proj');
+    mkdirSync(crlfDir, { recursive: true });
+    writeFileSync(join(crlfDir, 'win.py'), 'def greet():\r\n    x = 1\r\n    return x\r\n', 'utf8');
+    const crlfShadow = createShadowCopy(store, crlfDir);
+    const crlfEdit = executeShadowTool(crlfShadow.workDir, 'workspace-write', 'edit_file', {
+      path: 'win.py',
+      old_text: 'def greet():\n    x = 1',
+      new_text: 'def greet():\n    x = 42',
+    });
+    assert.equal(crlfEdit.ok, true, 'LF old_text must match CRLF file on Windows');
+    assert.equal(
+      readFileSync(join(crlfShadow.workDir, 'win.py'), 'utf8'),
+      'def greet():\r\n    x = 42\r\n    return x\r\n',
+      'CRLF line endings must be preserved cleanly'
+    );
+
+    // 9e: Deleting a session cleans up its unreferenced zero-change shadow folder on disk
+    const cleanSh = createShadowCopy(store, crlfDir);
+    const tmpDelSess = store.createSession({
+      personaId: 'codex-default',
+      title: '待删话题副本回收测试',
+      sourceDir: crlfDir,
+      shadowId: cleanSh.id,
+    });
+    assert.equal(existsSync(cleanSh.workDir), true);
+    store.deleteSession(tmpDelSess.id);
+    assert.equal(existsSync(cleanSh.workDir), false, 'Unreferenced clean shadow workDir must be removed on deleteSession');
+
+    // 9f: renderMarkdown handles CRLF and c++ / c# fenced code blocks
+    const mdCrlf = renderMarkdown('Title\r\n```c++\r\nint a = 1 < 2;\r\n```\r\nDone');
+    assert.ok(mdCrlf.includes('<pre><code>int a = 1 &lt; 2;'), 'CRLF + c++ fenced block must render as <pre><code>');
+  }
+  pass('9. v0.1.2 维护加固全套断言（纯净启动禁云端连接器与外部 Skill / 闪断重连防报错污染 / 首轮失败回滚死线程 / .jsonl.zst 解压读取 / CRLF 多行替换 / 删话题回收干净副本）');
+
+  console.log('\n🎉 ALL SIDEDESK v0.1.2 BACKEND + QUOTA + RED-TEAM E2E TESTS PASSED!');
 } finally {
   mockServer.close();
   try {
