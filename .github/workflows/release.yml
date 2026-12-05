@@ -102,7 +102,7 @@ jobs:
 
           stage_common() {
             local DEST="$1"
-            cp plugin.json mcp_config.json package.json package-lock.json LICENSE README.md "$DEST/"
+            cp plugin.json mcp_config.json package.json package-lock.json LICENSE README.md README.en.md "$DEST/"
             cp -R assets bin node_modules skills "$DEST/"
             mkdir -p "$DEST/app/dist" "$DEST/server"
             cp app/dist/app.html "$DEST/app/dist/app.html"

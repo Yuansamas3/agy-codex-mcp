@@ -1,5 +1,7 @@
 # agy-codex-mcp · SideDesk 副席 (`v0.2.0`)
 
+**中文** | [English](./README.en.md)
+
 基于 Google Antigravity 原生 **MCP App (`aux_pane`)** 规范构建的轻量级右侧 1v1 副工位插件。支持接入本机官方 **OpenAI Codex CLI** 或任意标准 **OpenAI 兼容 HTTP API**（DeepSeek / OpenRouter / SiliconFlow / 本地 Ollama 等），默认在物理隔离的影子副本中执行文件修改，经红绿 Unified Diff 审阅确认后再安全写回原目录。
 
 ---
