@@ -1,0 +1,188 @@
+name: Release Prebuilt Plugin Archive
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0); defaults to v<package.json version>'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Resolve and validate release version
+        id: meta
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          PLUGIN_VERSION="$(node -p "require('./plugin.json').version")"
+          if [ "$PKG_VERSION" != "$PLUGIN_VERSION" ]; then
+            echo "::error::package.json ($PKG_VERSION) and plugin.json ($PLUGIN_VERSION) versions do not match"
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="v${PKG_VERSION}"
+          fi
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [ "$TAG" != "$EXPECTED_TAG" ]; then
+            echo "::error::Release tag ($TAG) does not match manifest version ($EXPECTED_TAG)"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag: ${TAG}"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Syntax check server and build scripts
+        run: |
+          for f in server/*.mjs app/build.mjs; do
+            node --check "$f"
+          done
+
+      - name: Build single-file MCP App frontend
+        run: |
+          npm run build:app
+          test -s app/dist/app.html
+
+      - name: Prune devDependencies and verify pure-JS runtime portability
+        run: |
+          npm prune --omit=dev
+          node -e "
+            const fs = require('fs');
+            const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+            const bad = [];
+            for (const [pkgPath, meta] of Object.entries(lock.packages || {})) {
+              if (!pkgPath || meta.dev) continue;
+              if (meta.os || meta.cpu || meta.hasInstallScript) {
+                bad.push({ pkgPath, os: meta.os, cpu: meta.cpu, hasInstallScript: meta.hasInstallScript });
+              }
+            }
+            if (bad.length > 0) {
+              console.error('Non-portable runtime dependencies detected:', JSON.stringify(bad, null, 2));
+              process.exit(1);
+            }
+            console.log('Verified: 100% pure-JS cross-platform runtime dependencies.');
+          "
+          node --input-type=module -e "
+            import './server/codex-app-server.mjs';
+            import './server/runner-hub.mjs';
+            console.log('Server modules import cleanly after prune.');
+          "
+
+      - name: Stage Windows (.zip) and macOS/Linux (.tar.gz) zero-npm archives
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          rm -rf release-stage release-dist
+          mkdir -p release-stage/windows/agy-codex-mcp \
+                   release-stage/posix/agy-codex-mcp \
+                   release-dist
+
+          stage_common() {
+            local DEST="$1"
+            cp plugin.json mcp_config.json package.json package-lock.json LICENSE README.md "$DEST/"
+            cp -R assets bin node_modules skills "$DEST/"
+            mkdir -p "$DEST/app/dist" "$DEST/server"
+            cp app/dist/app.html "$DEST/app/dist/app.html"
+            for f in server/*.mjs; do
+              case "$(basename "$f")" in
+                test-*.mjs) continue ;;
+              esac
+              cp "$f" "$DEST/server/"
+            done
+          }
+
+          # 1. Windows prebuilt package (default mcp_config.json -> bin/launch.cmd)
+          stage_common release-stage/windows/agy-codex-mcp
+          (cd release-stage/windows && zip -qr "../../release-dist/agy-codex-mcp-${RELEASE_TAG}-windows.zip" agy-codex-mcp)
+
+          # 2. macOS / Linux prebuilt package (mcp_config.json -> /bin/sh bin/launch.sh, LF + chmod +x)
+          stage_common release-stage/posix/agy-codex-mcp
+          sed -i 's/\r$//' release-stage/posix/agy-codex-mcp/bin/launch.sh
+          chmod +x release-stage/posix/agy-codex-mcp/bin/launch.sh
+          cat > release-stage/posix/agy-codex-mcp/mcp_config.json <<'EOF'
+          {
+            "mcpServers": {
+              "sidedesk": {
+                "command": "/bin/sh",
+                "args": [
+                  "${PLUGIN_ROOT}/bin/launch.sh",
+                  "--data_dir=${PLUGIN_DATA}"
+                ]
+              }
+            }
+          }
+          EOF
+          tar -C release-stage/posix -czf "release-dist/agy-codex-mcp-${RELEASE_TAG}-macos-linux.tar.gz" agy-codex-mcp
+
+          (cd release-dist && sha256sum "agy-codex-mcp-${RELEASE_TAG}-windows.zip" "agy-codex-mcp-${RELEASE_TAG}-macos-linux.tar.gz" > SHA256SUMS.txt)
+          ls -lh release-dist
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Smoke-verify staged archives
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          unzip -l "release-dist/agy-codex-mcp-${RELEASE_TAG}-windows.zip" | grep -q "agy-codex-mcp/app/dist/app.html"
+          unzip -l "release-dist/agy-codex-mcp-${RELEASE_TAG}-windows.zip" | grep -q "agy-codex-mcp/node_modules/@modelcontextprotocol/sdk/package.json"
+          tar -tzf "release-dist/agy-codex-mcp-${RELEASE_TAG}-macos-linux.tar.gz" | grep -q "agy-codex-mcp/app/dist/app.html"
+          tar -xOf "release-dist/agy-codex-mcp-${RELEASE_TAG}-macos-linux.tar.gz" "agy-codex-mcp/mcp_config.json" | grep -q "launch.sh"
+          echo "Both prebuilt archives passed smoke checks."
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          const tag = process.env.RELEASE_TAG;
+          const notes = [
+            `## SideDesk · 副席 \`${tag}\`（免 \`npm install\` 预构建插件包）`,
+            '',
+            '解压即用，已内置 `app/dist/app.html` 与全部纯 JS 运行时 `node_modules`（无需运行 `npm install`，仅需本机安装 Node.js >= 20）：',
+            '',
+            `- **Windows**：下载 \`agy-codex-mcp-${tag}-windows.zip\`，解压使目录位于 \`%USERPROFILE%\\.gemini\\config\\plugins\\agy-codex-mcp\``,
+            `- **macOS / Linux**：下载 \`agy-codex-mcp-${tag}-macos-linux.tar.gz\`（已预设 \`launch.sh\` 与可执行权限），解压至 \`~/.gemini/config/plugins/\``,
+            '- 在 Antigravity 的 **MCP Servers** 设置中刷新/重启 `agy-codex-mcp_sidedesk` 即可使用。',
+            '',
+          ].join('\n');
+          writeFileSync('release-dist/RELEASE_NOTES.md', notes, 'utf8');
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "release-dist/agy-codex-mcp-${RELEASE_TAG}-windows.zip" \
+              "release-dist/agy-codex-mcp-${RELEASE_TAG}-macos-linux.tar.gz" \
+              "release-dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "release-dist/agy-codex-mcp-${RELEASE_TAG}-windows.zip" \
+              "release-dist/agy-codex-mcp-${RELEASE_TAG}-macos-linux.tar.gz" \
+              "release-dist/SHA256SUMS.txt" \
+              --title "SideDesk · 副席 ${RELEASE_TAG}" \
+              --notes-file release-dist/RELEASE_NOTES.md
+          fi

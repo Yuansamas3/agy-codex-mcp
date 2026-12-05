@@ -5,6 +5,11 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  buildAppServerSandboxPolicy,
+  buildAppServerThreadConfig,
+  CodexAppServerPool,
+} from './codex-app-server.mjs';
+import {
   composeOutboundUserPayload,
   composePersonaProfileBlock,
   composeTurnGuidanceHeader,
@@ -209,16 +214,62 @@ export class CodexRunner {
   constructor(store, quotaReader = null) {
     this.store = store;
     this.quotaReader = quotaReader;
-    this.runningJobs = new Map(); // jobId -> { controller, child, pid, lastMsgFile, coldStartTimer }
+    this.runningJobs = new Map(); // jobId -> { controller, child, pid, lastMsgFile, coldStartTimer, appServerClient, threadId, turnId, abortFallbackTimer }
     this.waiters = new Map(); // jobId -> Set<resolveFn>
     this.cacheFile = join(store.dataDir, 'codex-cache.json');
     this._binCache = this._loadDiskCache();
     this._probePromise = null;
+    this._liveModelsCache = null;
+    this._liveModelsPromise = null;
+    this.appServerPool = new CodexAppServerPool({
+      onRateLimits: (rl) => {
+        if (this.quotaReader && typeof this.quotaReader.updateLiveRateLimits === 'function') {
+          this.quotaReader.updateLiveRateLimits(rl);
+        }
+      },
+    });
 
     // Non-blocking startup warm-up only if cache is missing or cached binary path disappeared
     if (!this._binCache.path || !existsSync(this._binCache.path)) {
       this.refreshCodexBinaryAsync().catch(() => {});
     }
+  }
+
+  getLiveModelsFast() {
+    return this._liveModelsCache;
+  }
+
+  async refreshLiveModelsAsync({ force = false } = {}) {
+    if (!force && this._liveModelsPromise) return this._liveModelsPromise;
+    const bin = this.getCodexBinaryFast();
+    if (!bin?.path) return this._liveModelsCache;
+    this._liveModelsPromise = this.appServerPool
+      .listModels({
+        codexBinPath: bin.path,
+        extraPath: this.store.getExtraPath(),
+        force,
+      })
+      .then((res) => {
+        if (res?.models?.length) {
+          this._liveModelsCache = res;
+        }
+        return res;
+      })
+      .catch(() => this._liveModelsCache)
+      .finally(() => {
+        this._liveModelsPromise = null;
+      });
+    return this._liveModelsPromise;
+  }
+
+  async readLiveRateLimitsAsync() {
+    const fast = this.getCodexBinaryFast();
+    const binPath = fast?.path || (await this.refreshCodexBinaryAsync())?.path || '';
+    if (!binPath) return null;
+    return this.appServerPool.readRateLimits({
+      codexBinPath: binPath,
+      extraPath: this.store.getExtraPath(),
+    });
   }
 
   _loadDiskCache() {
@@ -855,6 +906,12 @@ export class CodexRunner {
       pid: null,
       lastMsgFile: null,
       coldStartTimer: null,
+      appServerClient: null,
+      threadId: null,
+      turnId: null,
+      unsubscribe: null,
+      abortFallbackTimer: null,
+      _interruptSent: false,
     });
 
     setImmediate(() => {
@@ -919,8 +976,26 @@ export class CodexRunner {
       }
     };
 
+    const clearAbortFallbackTimer = () => {
+      const cur = this.runningJobs.get(job.id);
+      if (cur?.abortFallbackTimer) {
+        clearTimeout(cur.abortFallbackTimer);
+        cur.abortFallbackTimer = null;
+      }
+    };
+
     const finishFailure = (errMsg) => {
       this._clearColdStartTimer(job.id);
+      clearAbortFallbackTimer();
+      const cur = this.runningJobs.get(job.id);
+      if (cur?.unsubscribe) {
+        try {
+          cur.unsubscribe();
+        } catch {
+          // ignore
+        }
+        cur.unsubscribe = null;
+      }
       this.runningJobs.delete(job.id);
       delete job._lastTransientError;
       rollbackUncommittedFirstTurn();
@@ -987,189 +1062,36 @@ export class CodexRunner {
       return;
     }
 
-    // Stage 2: Resolve Codex executable & launch child process
-    this._setStage(job, 'starting_engine', isDirect ? '启动引擎（Turbo 直通）' : '启动引擎');
-
-    let execPath;
-    let execArgs;
-    let outboundPrompt = String(prompt || '');
-    const lastMsgFile = join(this.store.tmpDir, `last_${job.id}.txt`);
-
-    if (_overrideCommand) {
-      execPath = _overrideCommand.command;
-      execArgs = _overrideCommand.args || [];
-    } else {
-      let bin;
-      try {
-        bin = await this.ensureCodexBinaryAsync(persona?.customCodexPath || '');
-      } catch (err) {
-        finishFailure(err.message);
-        return;
-      }
-      if (!bin?.path) {
-        finishFailure('未找到本机 Codex CLI（请确认已安装 Codex CLI / Codex 桌面端，或在人物卡中填写自定义 Codex 路径）');
-        return;
-      }
-      execPath = bin.path;
-
-      const userProfile = this.store.getUserProfile();
-      const profileBlock = composePersonaProfileBlock(persona, userProfile);
-      const hadRollback = Boolean(session.pendingDiskRollbackNotice);
-      if (hadRollback) {
-        session.pendingDiskRollbackNotice = false;
-      }
-      const anchorEval = evaluateAnchorSync(session, profileBlock, prompt);
-      this.store.scheduleSave();
-
-      const turnGuidanceHeader = composeTurnGuidanceHeader({
-        workDir: runWorkDir,
-        permissions: effectivePerms,
-        directMode: isDirect,
-        hadRollback,
-        inheritedSummary: session.inheritedSummary,
-        isFirstTurnWithInherited: Boolean(session.inheritedSummary?.summary && !session.codexThreadId),
-      });
-      outboundPrompt = composeOutboundUserPayload({
-        userPrompt: prompt,
-        turnGuidanceHeader,
-        recencySyncBlock: anchorEval.recencySyncBlock,
-      });
-
-      const devInst = buildDeveloperInstructions(persona, {
-        isDirect,
-        absSourceDir: runWorkDir,
-        permissions: effectivePerms,
-        userProfile,
-        inheritedSummary: session.inheritedSummary,
-      });
-      const validImages = Array.isArray(images)
-        ? images.map((x) => String(x || '').trim()).filter((p) => p && existsSync(p))
-        : [];
-
-      const winSandbox =
-        effectiveCleanConfig && !isDirect
-          ? readCodexUserDefaults().windowsSandbox || 'unelevated'
-          : '';
-
-      execArgs = buildCodexArgs({
-        isDirect,
-        isResume: Boolean(session.codexThreadId),
-        sandbox: effectiveSandbox,
-        permissions: effectivePerms,
-        workDir: runWorkDir,
-        effectiveModel,
-        effectiveEffort,
-        fastMode: effectiveFastMode,
-        cleanCodexConfig: effectiveCleanConfig,
-        windowsSandbox: winSandbox,
-        devInst,
-        validImages,
-        lastMsgFile,
-        codexThreadId: session.codexThreadId || '',
-      });
-    }
-
-    if (controller.signal.aborted || job.status === 'aborted') {
-      finishFailure('已中止');
-      return;
-    }
-
-    this.store.appendJobEvent(
-      job,
-      'system',
-      `启动 ${persona.name} [Codex] (${effectiveModel} / ${effectiveEffort} / ${isDirect ? '⚡ Turbo 直通' : effectiveSandbox}${session.codexThreadId ? ' / resume' : ''})`
-    );
-
-    let child;
-    try {
-      child = spawn(execPath, execArgs, {
-        cwd: runWorkDir,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        detached: process.platform !== 'win32',
-        env: buildAugmentedEnv(
-          process.env,
-          this.store.getExtraPath(),
-          { NO_COLOR: '1' },
-          getCodexBundledToolDirs(execPath)
-        ),
-      });
-    } catch (err) {
-      finishFailure(`拉起 Codex CLI 失败: ${err.message}`);
-      return;
-    }
-
-    const active = this.runningJobs.get(job.id);
-    if (!active || controller.signal.aborted || job.status === 'aborted') {
-      this._killProcessTree(child.pid, child);
-      finishFailure('已中止');
-      return;
-    }
-    active.child = child;
-    active.pid = child.pid;
-    active.lastMsgFile = lastMsgFile;
-
-    // Cold-start watchdog: abort cleanly if thread.started is not received within 45s
-    const timeoutMs = Math.max(500, Number(coldStartTimeoutMs) || DEFAULT_COLD_START_TIMEOUT_MS);
-    let timedOutColdStart = false;
-    active.coldStartTimer = setTimeout(() => {
-      if (job.status !== 'running') return;
-      timedOutColdStart = true;
-      job.error = `Codex 冷启动超时（${(timeoutMs / 1000).toFixed(0)}s 内未收到 thread.started 首包），可能是网络异常、登录过期或进程假死。已自动强杀进程，绝不自动重发。`;
-      this.store.appendJobEvent(job, 'error', job.error);
-      this._killProcessTree(child.pid, child);
-    }, timeoutMs);
-
-    let stdoutBuf = '';
-    let stderrText = '';
-
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      stdoutBuf += chunk;
-      const lines = stdoutBuf.split(/\r?\n/);
-      stdoutBuf = lines.pop() ?? '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const evt = JSON.parse(trimmed);
-          this._handleCodexEvent(job, session, evt);
-        } catch {
-          this.store.appendJobEvent(job, 'system', trimmed.slice(0, 300));
-        }
-      }
-    });
-
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk) => {
-      stderrText += chunk;
-      if (stderrText.length > 8000) stderrText = stderrText.slice(-8000);
-    });
-
-    child.on('error', (err) => {
-      finishFailure(`进程启动错误: ${err.message}`);
-    });
-
-    child.on('close', async (code) => {
+    const finalizeTurn = async ({
+      code,
+      timedOutColdStart = false,
+      stderrText = '',
+      lastMsgFilePath = '',
+      hasLiveContextUsage = false,
+    }) => {
       this._clearColdStartTimer(job.id);
-      this.runningJobs.delete(job.id);
-
-      if (stdoutBuf.trim()) {
+      clearAbortFallbackTimer();
+      const cur = this.runningJobs.get(job.id);
+      if (cur?.unsubscribe) {
         try {
-          this._handleCodexEvent(job, session, JSON.parse(stdoutBuf.trim()));
+          cur.unsubscribe();
         } catch {
           // ignore
         }
+        cur.unsubscribe = null;
       }
+      this.runningJobs.delete(job.id);
 
       let fileReply = '';
-      try {
-        if (existsSync(lastMsgFile)) {
-          fileReply = readFileSync(lastMsgFile, 'utf8').trim();
-          unlinkSync(lastMsgFile);
+      if (lastMsgFilePath) {
+        try {
+          if (existsSync(lastMsgFilePath)) {
+            fileReply = readFileSync(lastMsgFilePath, 'utf8').trim();
+            unlinkSync(lastMsgFilePath);
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
 
       if (fileReply) {
@@ -1287,9 +1209,9 @@ export class CodexRunner {
       if (this.quotaReader) {
         try {
           const { contextUsage } = await this.quotaReader.refreshAll({
-            threadId: session.codexThreadId || job.codexThreadId || '',
+            threadId: hasLiveContextUsage ? '' : session.codexThreadId || job.codexThreadId || '',
           });
-          if (contextUsage) {
+          if (contextUsage && !hasLiveContextUsage) {
             session.contextUsage = contextUsage;
           }
         } catch {
@@ -1323,6 +1245,225 @@ export class CodexRunner {
 
       this.store.flush();
       this._notifyWaiters(job.id, job);
+    };
+
+    // Stage 2: Resolve Codex executable & launch engine (persistent app-server first, exec fallback)
+    this._setStage(job, 'starting_engine', isDirect ? '启动引擎（Turbo 直通）' : '启动引擎');
+
+    let execPath;
+    let execArgs;
+    let outboundPrompt = String(prompt || '');
+    let devInst = '';
+    let validImages = [];
+    let winSandbox = '';
+    const lastMsgFile = join(this.store.tmpDir, `last_${job.id}.txt`);
+    const timeoutMs = Math.max(500, Number(coldStartTimeoutMs) || DEFAULT_COLD_START_TIMEOUT_MS);
+
+    if (_overrideCommand) {
+      execPath = _overrideCommand.command;
+      execArgs = _overrideCommand.args || [];
+    } else {
+      let bin;
+      try {
+        bin = await this.ensureCodexBinaryAsync(persona?.customCodexPath || '');
+      } catch (err) {
+        finishFailure(err.message);
+        return;
+      }
+      if (!bin?.path) {
+        finishFailure('未找到本机 Codex CLI（请确认已安装 Codex CLI / Codex 桌面端，或在人物卡中填写自定义 Codex 路径）');
+        return;
+      }
+      execPath = bin.path;
+
+      const userProfile = this.store.getUserProfile();
+      const profileBlock = composePersonaProfileBlock(persona, userProfile);
+      const hadRollback = Boolean(session.pendingDiskRollbackNotice);
+      if (hadRollback) {
+        session.pendingDiskRollbackNotice = false;
+      }
+      const anchorEval = evaluateAnchorSync(session, profileBlock, prompt);
+      this.store.scheduleSave();
+
+      const turnGuidanceHeader = composeTurnGuidanceHeader({
+        workDir: runWorkDir,
+        permissions: effectivePerms,
+        directMode: isDirect,
+        hadRollback,
+        inheritedSummary: session.inheritedSummary,
+        isFirstTurnWithInherited: Boolean(session.inheritedSummary?.summary && !session.codexThreadId),
+      });
+      outboundPrompt = composeOutboundUserPayload({
+        userPrompt: prompt,
+        turnGuidanceHeader,
+        recencySyncBlock: anchorEval.recencySyncBlock,
+      });
+
+      devInst = buildDeveloperInstructions(persona, {
+        isDirect,
+        absSourceDir: runWorkDir,
+        permissions: effectivePerms,
+        userProfile,
+        inheritedSummary: session.inheritedSummary,
+      });
+      validImages = Array.isArray(images)
+        ? images.map((x) => String(x || '').trim()).filter((p) => p && existsSync(p))
+        : [];
+
+      winSandbox =
+        effectiveCleanConfig && !isDirect
+          ? readCodexUserDefaults().windowsSandbox || 'unelevated'
+          : '';
+
+      // Primary path: persistent `codex app-server --stdio` JSON-RPC daemon
+      const forceExecTransport =
+        String(process.env.SIDEDESK_CODEX_TRANSPORT || '').trim().toLowerCase() === 'exec';
+
+      if (!forceExecTransport) {
+        const handledByAppServer = await this._tryRunViaAppServer({
+          job,
+          session,
+          persona,
+          execPath,
+          runWorkDir,
+          isDirect,
+          effectiveModel,
+          effectiveEffort,
+          effectiveFastMode,
+          effectiveCleanConfig,
+          effectiveSandbox,
+          effectivePerms,
+          winSandbox,
+          devInst,
+          outboundPrompt,
+          validImages,
+          timeoutMs,
+          controller,
+          finishFailure,
+          finalizeTurn,
+        });
+        if (handledByAppServer) {
+          return;
+        }
+        if (controller.signal.aborted || job.status === 'aborted') {
+          finishFailure('已中止');
+          return;
+        }
+      }
+
+      execArgs = buildCodexArgs({
+        isDirect,
+        isResume: Boolean(session.codexThreadId),
+        sandbox: effectiveSandbox,
+        permissions: effectivePerms,
+        workDir: runWorkDir,
+        effectiveModel,
+        effectiveEffort,
+        fastMode: effectiveFastMode,
+        cleanCodexConfig: effectiveCleanConfig,
+        windowsSandbox: winSandbox,
+        devInst,
+        validImages,
+        lastMsgFile,
+        codexThreadId: session.codexThreadId || '',
+      });
+    }
+
+    if (controller.signal.aborted || job.status === 'aborted') {
+      finishFailure('已中止');
+      return;
+    }
+
+    job.transport = 'exec';
+    this.store.appendJobEvent(
+      job,
+      'system',
+      `启动 ${persona.name} [Codex exec] (${effectiveModel} / ${effectiveEffort} / ${isDirect ? '⚡ Turbo 直通' : effectiveSandbox}${session.codexThreadId ? ' / resume' : ''})`
+    );
+
+    let child;
+    try {
+      child = spawn(execPath, execArgs, {
+        cwd: runWorkDir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        env: buildAugmentedEnv(
+          process.env,
+          this.store.getExtraPath(),
+          { NO_COLOR: '1' },
+          getCodexBundledToolDirs(execPath)
+        ),
+      });
+    } catch (err) {
+      finishFailure(`拉起 Codex CLI 失败: ${err.message}`);
+      return;
+    }
+
+    const active = this.runningJobs.get(job.id);
+    if (!active || controller.signal.aborted || job.status === 'aborted') {
+      this._killProcessTree(child.pid, child);
+      finishFailure('已中止');
+      return;
+    }
+    active.child = child;
+    active.pid = child.pid;
+    active.lastMsgFile = lastMsgFile;
+
+    // Cold-start watchdog: abort cleanly if thread.started is not received within timeoutMs
+    let timedOutColdStart = false;
+    active.coldStartTimer = setTimeout(() => {
+      if (job.status !== 'running') return;
+      timedOutColdStart = true;
+      job.error = `Codex 冷启动超时（${(timeoutMs / 1000).toFixed(0)}s 内未收到 thread.started 首包），可能是网络异常、登录过期或进程假死。已自动强杀进程，绝不自动重发。`;
+      this.store.appendJobEvent(job, 'error', job.error);
+      this._killProcessTree(child.pid, child);
+    }, timeoutMs);
+
+    let stdoutBuf = '';
+    let stderrText = '';
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk;
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const evt = JSON.parse(trimmed);
+          this._handleCodexEvent(job, session, evt);
+        } catch {
+          this.store.appendJobEvent(job, 'system', trimmed.slice(0, 300));
+        }
+      }
+    });
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      stderrText += chunk;
+      if (stderrText.length > 8000) stderrText = stderrText.slice(-8000);
+    });
+
+    child.on('error', (err) => {
+      finishFailure(`进程启动错误: ${err.message}`);
+    });
+
+    child.on('close', async (code) => {
+      if (stdoutBuf.trim()) {
+        try {
+          this._handleCodexEvent(job, session, JSON.parse(stdoutBuf.trim()));
+        } catch {
+          // ignore
+        }
+      }
+      await finalizeTurn({
+        code,
+        timedOutColdStart,
+        stderrText,
+        lastMsgFilePath: lastMsgFile,
+      });
     });
 
     try {
@@ -1330,6 +1471,543 @@ export class CodexRunner {
     } catch {
       // ignore
     }
+  }
+
+  /**
+   * Executes a turn on the persistent `codex app-server --stdio` JSON-RPC daemon.
+   * Returns `true` if handled (completed, failed, or aborted), or `false` if pre-turn setup
+   * failed cleanly and the caller may safely fall back to legacy `codex exec`.
+   */
+  async _tryRunViaAppServer({
+    job,
+    session,
+    persona,
+    execPath,
+    runWorkDir,
+    isDirect,
+    effectiveModel,
+    effectiveEffort,
+    effectiveFastMode,
+    effectiveCleanConfig,
+    effectiveSandbox,
+    effectivePerms,
+    winSandbox,
+    devInst,
+    outboundPrompt,
+    validImages,
+    timeoutMs,
+    controller,
+    finishFailure,
+    finalizeTurn,
+  }) {
+    let client;
+    try {
+      client = await this.appServerPool.acquire({
+        codexBinPath: execPath,
+        cleanCodexConfig: effectiveCleanConfig,
+        extraPath: this.store.getExtraPath(),
+      });
+    } catch (err) {
+      if (controller.signal.aborted || job.status === 'aborted') return true;
+      this.store.appendJobEvent(
+        job,
+        'system',
+        `常驻 App-Server 不可用（${String(err.message || err).slice(0, 120)}），自动回退到 codex exec`
+      );
+      return false;
+    }
+
+    if (controller.signal.aborted || job.status === 'aborted') {
+      finishFailure('已中止');
+      return true;
+    }
+
+    const { sandboxMode, sandboxPolicy } = buildAppServerSandboxPolicy({
+      isDirect,
+      permissions: effectivePerms,
+      sandbox: effectiveSandbox,
+      workDir: runWorkDir,
+    });
+    const threadConfig = buildAppServerThreadConfig({
+      isDirect,
+      permissions: effectivePerms,
+      sandbox: effectiveSandbox,
+      cleanCodexConfig: effectiveCleanConfig,
+      windowsSandbox: winSandbox,
+    });
+    const serviceTier = effectiveFastMode ? 'fast' : 'default';
+    const isResume = Boolean(session.codexThreadId);
+
+    let threadId = session.codexThreadId || '';
+    try {
+      if (isResume) {
+        const res = await client.resumeThread({
+          threadId,
+          model: effectiveModel || null,
+          serviceTier,
+          cwd: runWorkDir,
+          approvalPolicy: 'never',
+          sandbox: sandboxMode,
+          config: threadConfig,
+          developerInstructions: devInst,
+          excludeTurns: true,
+        });
+        threadId = res?.thread?.id || threadId;
+      } else {
+        const res = await client.startThread({
+          model: effectiveModel || null,
+          serviceTier,
+          cwd: runWorkDir,
+          approvalPolicy: 'never',
+          sandbox: sandboxMode,
+          config: threadConfig,
+          developerInstructions: devInst,
+          ephemeral: false,
+        });
+        threadId = res?.thread?.id || '';
+      }
+      if (!threadId) {
+        throw new Error('app-server 未返回有效 threadId');
+      }
+    } catch (err) {
+      if (controller.signal.aborted || job.status === 'aborted') {
+        finishFailure('已中止');
+        return true;
+      }
+      this.store.appendJobEvent(
+        job,
+        'system',
+        `App-Server 会话准备失败（${String(err.message || err).slice(0, 140)}），自动回退到 codex exec`
+      );
+      return false;
+    }
+
+    if (controller.signal.aborted || job.status === 'aborted') {
+      finishFailure('已中止');
+      return true;
+    }
+
+    const active = this.runningJobs.get(job.id);
+    if (!active) {
+      finishFailure('已中止');
+      return true;
+    }
+
+    job.transport = 'app-server';
+    job.codexThreadId = threadId;
+    if (session) {
+      session.codexThreadId = threadId;
+      session.updatedAt = Date.now();
+    }
+    this.store.appendJobEvent(
+      job,
+      'system',
+      `启动 ${persona.name} [Codex App-Server 常驻] (${effectiveModel} / ${effectiveEffort} / ${isDirect ? '⚡ Turbo 直通' : effectiveSandbox}${isResume ? ' / resume' : ''})`
+    );
+    this.store.appendJobEvent(job, 'system', `已接入常驻 Codex 会话 ${threadId.slice(0, 8)}...`, {
+      transport: 'app-server',
+      threadId,
+      resumed: isResume,
+    });
+
+    const inputItems = [{ type: 'text', text: outboundPrompt, text_elements: [] }];
+    for (const imgPath of validImages) {
+      inputItems.push({ type: 'localImage', path: imgPath });
+    }
+
+    const liveAgentBuffers = new Map();
+    let currentTurnId = '';
+    let hasLiveContextUsage = false;
+    let timedOutColdStart = false;
+    let settled = false;
+    let resolveTurnDone;
+    const turnDonePromise = new Promise((res) => {
+      resolveTurnDone = res;
+    });
+
+    const finishTurnPromise = (result) => {
+      if (settled) return;
+      settled = true;
+      resolveTurnDone(result);
+    };
+
+    const onNotification = (method, params = {}) => {
+      if (settled) return;
+      if (method === '__transport_closed__') {
+        const msg = String(params.message || '常驻 App-Server 进程意外断开');
+        if (job.status !== 'aborted' && !controller.signal.aborted && !timedOutColdStart) {
+          job.error = job.error || msg;
+          this.store.appendJobEvent(job, 'error', `常驻通道断开: ${msg}`, params);
+        }
+        finishTurnPromise({ code: 1, stderrText: msg });
+        return;
+      }
+
+      const notifTurnId = params.turnId || params.turn?.id || '';
+      if (currentTurnId && notifTurnId && notifTurnId !== currentTurnId) {
+        return;
+      }
+
+      if (method === 'turn/started') {
+        this._clearColdStartTimer(job.id);
+        if (!currentTurnId && params.turn?.id) {
+          currentTurnId = params.turn.id;
+          active.turnId = currentTurnId;
+        }
+        job._lastTransientError = '';
+        this._setStage(job, 'executing', '思考与执行中');
+        this.store.appendJobEvent(job, 'system', '开始推理与执行...', {
+          transport: 'app-server',
+          turnId: currentTurnId,
+        });
+        if ((job.status === 'aborted' || controller.signal.aborted) && currentTurnId && !active._interruptSent) {
+          active._interruptSent = true;
+          client.interruptTurn(threadId, currentTurnId).catch(() => {});
+        }
+        return;
+      }
+
+      if (method === 'thread/tokenUsage/updated') {
+        const tu = params.tokenUsage;
+        const last = tu?.last || tu?.total || null;
+        if (last && typeof last === 'object') {
+          const inputTokens = Math.max(0, Math.round(Number(last.inputTokens) || 0));
+          const outputTokens = Math.max(0, Math.round(Number(last.outputTokens) || 0));
+          const cachedTokens = Math.max(0, Math.round(Number(last.cachedInputTokens) || 0));
+          const reasoningTokens = Math.max(0, Math.round(Number(last.reasoningOutputTokens) || 0));
+          const totalTokens = Math.max(
+            0,
+            Math.round(Number(last.totalTokens) || inputTokens + outputTokens)
+          );
+          job.usage = {
+            input_tokens: inputTokens,
+            cached_input_tokens: cachedTokens,
+            output_tokens: outputTokens,
+            reasoning_output_tokens: reasoningTokens,
+          };
+          const maxTokens =
+            Number(tu?.modelContextWindow) ||
+            Number(readCodexUserDefaults().modelContextWindows?.[effectiveModel]) ||
+            0;
+          const ctx = normalizeContextUsage({
+            usedTokens: totalTokens,
+            inputTokens,
+            outputTokens,
+            cachedTokens,
+            reasoningTokens,
+            maxTokens,
+            source: 'codex-app-server',
+            updatedAt: Date.now(),
+          });
+          if (ctx) {
+            session.contextUsage = ctx;
+            hasLiveContextUsage = true;
+          }
+          this.store.scheduleSave();
+        }
+        return;
+      }
+
+      if (method === 'error') {
+        this._clearColdStartTimer(job.id);
+        const msg = String(
+          params.error?.message || params.message || JSON.stringify(params)
+        ).trim();
+        if (params.willRetry || /^Reconnecting\.\.\.\s*\d+\/\d+/i.test(msg)) {
+          job._lastTransientError = msg;
+          this._setStage(job, 'executing', '网络波动重连中...');
+          this.store.appendJobEvent(job, 'system', `网络波动自动重连: ${msg}`, {
+            willRetry: true,
+            message: msg,
+          });
+          return;
+        }
+        job.error = msg;
+        this.store.appendJobEvent(job, 'error', `执行异常: ${msg}`, {
+          willRetry: false,
+          message: msg,
+          additionalDetails: params.error?.additionalDetails || null,
+        });
+        return;
+      }
+
+      if (method === 'item/agentMessage/delta') {
+        this._clearColdStartTimer(job.id);
+        job._lastTransientError = '';
+        const itemId = String(params.itemId || '__default__');
+        const delta = typeof params.delta === 'string' ? params.delta : '';
+        if (delta) {
+          const next = (liveAgentBuffers.get(itemId) || '') + delta;
+          liveAgentBuffers.set(itemId, next);
+          job.liveReply = next;
+          this._setStage(job, 'executing', '正在输出回复...');
+        }
+        return;
+      }
+
+      if (
+        method === 'item/reasoning/summaryTextDelta' ||
+        method === 'item/reasoning/textDelta'
+      ) {
+        this._clearColdStartTimer(job.id);
+        if (job.stage !== 'thinking') {
+          this._setStage(job, 'thinking', '正在深度思考...');
+        }
+        return;
+      }
+
+      if (method === 'item/started' || method === 'item/completed') {
+        this._clearColdStartTimer(job.id);
+        job._lastTransientError = '';
+        const item = params.item;
+        if (!item || typeof item !== 'object') return;
+        const isStarted = method === 'item/started';
+        const isCompleted = method === 'item/completed';
+
+        if (item.type === 'reasoning') {
+          if (isStarted) {
+            this._setStage(job, 'thinking', '正在深度思考...');
+            this.store.appendJobEvent(job, 'reasoning', '正在深度思考...', {
+              itemType: 'reasoning',
+              phase: 'started',
+            });
+          } else if (isCompleted) {
+            const sumText = [
+              ...(Array.isArray(item.summary) ? item.summary : []),
+              ...(Array.isArray(item.content) ? item.content : []),
+            ]
+              .map((x) => String(x || '').trim())
+              .filter(Boolean)
+              .join('\n');
+            if (sumText) {
+              this.store.appendJobEvent(job, 'reasoning', sumText.slice(0, 260), {
+                itemType: 'reasoning',
+                phase: 'completed',
+                summary: sumText.slice(0, 2000),
+              });
+            }
+          }
+          return;
+        }
+
+        if (item.type === 'agentMessage') {
+          const txt =
+            (typeof item.text === 'string' && item.text) ||
+            (item.id ? liveAgentBuffers.get(String(item.id)) || '' : '');
+          if (txt) {
+            this._setStage(job, 'executing', '正在输出回复...');
+            job.liveReply = txt;
+            if (isCompleted) {
+              job.finalReply = txt;
+              this.store.appendJobEvent(job, 'message', txt.slice(0, 260), {
+                itemType: 'agentMessage',
+                phase: item.phase || null,
+                text: txt.slice(0, 4000),
+              });
+            } else {
+              this.store.scheduleSave();
+            }
+          }
+          return;
+        }
+
+        if (item.type === 'commandExecution') {
+          const cmd = String(item.command || '(command)');
+          if (isStarted) {
+            this._setStage(job, 'executing', '执行命令中...');
+            this.store.appendJobEvent(job, 'command', `执行命令: ${cmd}`, {
+              itemType: 'commandExecution',
+              phase: 'started',
+              command: cmd.slice(0, 600),
+              cwd: String(item.cwd || ''),
+            });
+          } else if (isCompleted) {
+            const exitCode = item.exitCode ?? null;
+            const durationMs = item.durationMs ?? null;
+            const output = String(item.aggregatedOutput || '');
+            job.commandsRun = job.commandsRun || [];
+            job.commandsRun.push({
+              command: cmd.slice(0, 300),
+              exitCode,
+            });
+            this.store.appendJobEvent(
+              job,
+              'command',
+              `命令结束 (exit ${exitCode ?? '?'}): ${cmd}`,
+              {
+                itemType: 'commandExecution',
+                phase: 'completed',
+                command: cmd.slice(0, 600),
+                cwd: String(item.cwd || ''),
+                exitCode,
+                durationMs,
+                status: item.status || '',
+                output: output.slice(0, 4000),
+                outputTruncated: output.length > 4000,
+              }
+            );
+          }
+          return;
+        }
+
+        if (item.type === 'fileChange' && isCompleted) {
+          const changes = Array.isArray(item.changes) ? item.changes : [];
+          if (changes.length > 0) {
+            const normalized = changes.slice(0, 30).map((c) => {
+              const kindStr = typeof c?.kind === 'string' ? c.kind : c?.kind?.type || 'edit';
+              return {
+                path: String(c?.path || ''),
+                kind: kindStr,
+                movePath: c?.kind?.move_path || null,
+                diff: String(c?.diff || '').slice(0, 2000),
+              };
+            });
+            const summary = normalized.map((c) => `${c.kind} ${c.path}`).join(', ');
+            this.store.appendJobEvent(job, 'file', `文件变更事件: ${summary}`, {
+              itemType: 'fileChange',
+              status: item.status || '',
+              changes: normalized,
+            });
+          }
+          return;
+        }
+
+        if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
+          const toolName = item.server
+            ? `${item.server}.${item.tool || 'mcp'}`
+            : item.tool || item.name || 'tool';
+          this.store.appendJobEvent(
+            job,
+            'tool',
+            isStarted ? `调用工具: ${toolName}` : `工具完成: ${toolName}`,
+            {
+              itemType: item.type,
+              phase: isStarted ? 'started' : 'completed',
+              tool: toolName,
+              server: item.server || null,
+              status: item.status || '',
+              durationMs: item.durationMs ?? null,
+              error: item.error?.message || null,
+            }
+          );
+          return;
+        }
+
+        if (item.type === 'webSearch' && isCompleted) {
+          const q = String(item.query || '').trim();
+          this.store.appendJobEvent(job, 'tool', `网页检索: ${q || '(search)'}`, {
+            itemType: 'webSearch',
+            query: q.slice(0, 300),
+          });
+        }
+        return;
+      }
+
+      if (method === 'turn/completed') {
+        this._clearColdStartTimer(job.id);
+        job._lastTransientError = '';
+        const turn = params.turn || {};
+        if (Array.isArray(turn.items)) {
+          for (let i = turn.items.length - 1; i >= 0; i--) {
+            const it = turn.items[i];
+            if (it?.type === 'agentMessage' && typeof it.text === 'string' && it.text.trim()) {
+              if (!job.finalReply) job.finalReply = it.text;
+              break;
+            }
+          }
+        }
+        const st = String(turn.status || 'completed');
+        if (st === 'completed') {
+          finishTurnPromise({ code: 0, stderrText: '' });
+        } else if (st === 'interrupted') {
+          const errMsg = turn.error?.message || '任务已中断';
+          if (job.status !== 'aborted' && !controller.signal.aborted && !timedOutColdStart) {
+            job.error = job.error || errMsg;
+          }
+          finishTurnPromise({ code: 130, stderrText: errMsg });
+        } else {
+          const detail = [turn.error?.message, turn.error?.additionalDetails]
+            .filter(Boolean)
+            .join(' — ');
+          if (detail) job.error = detail;
+          finishTurnPromise({ code: 1, stderrText: detail || `turn ${st}` });
+        }
+      }
+    };
+
+    const unsubscribe = client.subscribeThread(threadId, onNotification);
+    active.appServerClient = client;
+    active.threadId = threadId;
+    active.unsubscribe = unsubscribe;
+
+    active.coldStartTimer = setTimeout(() => {
+      if (job.status !== 'running' || settled) return;
+      timedOutColdStart = true;
+      job.error = `Codex 冷启动超时（${(timeoutMs / 1000).toFixed(0)}s 内未收到首包响应），可能是网络异常、登录过期或进程假死。已自动中断，绝不自动重发。`;
+      this.store.appendJobEvent(job, 'error', job.error);
+      if (currentTurnId) {
+        client.interruptTurn(threadId, currentTurnId).catch(() => {});
+      }
+      active.abortFallbackTimer = setTimeout(() => {
+        if (!settled) {
+          this.appServerPool.disposeClient(client, '冷启动超时强制重置 App-Server');
+        }
+      }, 2_500);
+    }, timeoutMs);
+
+    try {
+      const turnRes = await client.startTurn({
+        threadId,
+        input: inputItems,
+        cwd: runWorkDir,
+        approvalPolicy: 'never',
+        sandboxPolicy,
+        model: effectiveModel || null,
+        serviceTier,
+        effort: effectiveEffort || null,
+      });
+      if (turnRes?.turn?.id) {
+        currentTurnId = turnRes.turn.id;
+        active.turnId = currentTurnId;
+      }
+      if ((job.status === 'aborted' || controller.signal.aborted) && currentTurnId && !active._interruptSent) {
+        active._interruptSent = true;
+        client.interruptTurn(threadId, currentTurnId).catch(() => {});
+      }
+    } catch (err) {
+      this._clearColdStartTimer(job.id);
+      unsubscribe();
+      active.unsubscribe = null;
+      active.appServerClient = null;
+      active.threadId = null;
+      active.turnId = null;
+      if (controller.signal.aborted || job.status === 'aborted') {
+        finishFailure('已中止');
+        return true;
+      }
+      const msg = String(err?.message || err || '');
+      const isProtocolReject =
+        /method not found|invalid params|unknown variant|missing field|deserialize/i.test(msg);
+      if (isProtocolReject) {
+        this.store.appendJobEvent(
+          job,
+          'system',
+          `App-Server 协议不兼容（${msg.slice(0, 120)}），自动回退到 codex exec`
+        );
+        return false;
+      }
+      finishFailure(`App-Server 启动回合失败: ${msg}`);
+      return true;
+    }
+
+    const result = await turnDonePromise;
+    await finalizeTurn({
+      code: result.code,
+      timedOutColdStart,
+      stderrText: result.stderrText || '',
+      hasLiveContextUsage,
+    });
+    return true;
   }
 
   abortJob(jobId, reason = '用户手动中止') {
@@ -1348,7 +2026,23 @@ export class CodexRunner {
     if (active) {
       this._clearColdStartTimer(job.id);
       active.controller.abort();
-      if (active.child || active.pid) {
+      if (active.appServerClient && active.threadId) {
+        if (active.turnId && !active._interruptSent) {
+          active._interruptSent = true;
+          active.appServerClient.interruptTurn(active.threadId, active.turnId).catch(() => {});
+        }
+        if (!active.abortFallbackTimer) {
+          const targetClient = active.appServerClient;
+          active.abortFallbackTimer = setTimeout(() => {
+            if (this.runningJobs.has(job.id)) {
+              this.appServerPool.disposeClient(
+                targetClient,
+                '中止任务等待超时，重置常驻 App-Server'
+              );
+            }
+          }, 4_000);
+        }
+      } else if (active.child || active.pid) {
         this._killProcessTree(active.pid, active.child);
       }
     }
@@ -1380,6 +2074,94 @@ export class CodexRunner {
     if (!bin?.path) {
       throw new Error('未检测到本机 Codex CLI，无法使用该成员整理摘要');
     }
+
+    // Fast path: reuse persistent app-server with ephemeral read-only low-effort thread
+    const forceExec =
+      String(process.env.SIDEDESK_CODEX_TRANSPORT || '').trim().toLowerCase() === 'exec';
+    if (!forceExec) {
+      try {
+        const client = await this.appServerPool.acquire({
+          codexBinPath: bin.path,
+          cleanCodexConfig: true,
+          extraPath: this.store.getExtraPath(),
+        });
+        const tRes = await client.startThread({
+          model: persona?.model || null,
+          serviceTier: 'default',
+          cwd: this.store.tmpDir,
+          approvalPolicy: 'never',
+          sandbox: 'read-only',
+          config: {
+            'features.shell_tool': false,
+            'features.unified_exec': false,
+          },
+          ephemeral: true,
+        });
+        const threadId = tRes?.thread?.id;
+        if (threadId) {
+          const text = await new Promise((resolveSum, rejectSum) => {
+            let liveBuf = '';
+            let finalText = '';
+            let settled = false;
+            let turnId = '';
+            const done = (err, val) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              unsub();
+              if (err) rejectSum(err);
+              else resolveSum(val);
+            };
+            const unsub = client.subscribeThread(threadId, (method, params = {}) => {
+              if (method === '__transport_closed__') {
+                done(new Error(params.message || 'app-server 断开'));
+                return;
+              }
+              if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+                liveBuf += params.delta;
+              } else if (method === 'item/completed' && params.item?.type === 'agentMessage') {
+                if (typeof params.item.text === 'string' && params.item.text.trim()) {
+                  finalText = params.item.text;
+                }
+              } else if (method === 'turn/completed') {
+                const st = params.turn?.status || 'completed';
+                if (st === 'completed') {
+                  const out = (finalText || liveBuf).trim();
+                  if (out) done(null, out);
+                  else done(new Error('app-server 摘要返回空内容'));
+                } else {
+                  done(new Error(params.turn?.error?.message || `app-server 摘要失败 (${st})`));
+                }
+              }
+            });
+            const timer = setTimeout(() => {
+              if (turnId) client.interruptTurn(threadId, turnId).catch(() => {});
+              done(new Error(`压缩摘要超时 (${Math.round(timeoutMs / 1000)}s)`));
+            }, timeoutMs);
+
+            client
+              .startTurn({
+                threadId,
+                input: [{ type: 'text', text: String(promptText || ''), text_elements: [] }],
+                cwd: this.store.tmpDir,
+                approvalPolicy: 'never',
+                sandboxPolicy: { type: 'readOnly', networkAccess: false },
+                model: persona?.model || null,
+                serviceTier: 'default',
+                effort: 'low',
+              })
+              .then((res) => {
+                turnId = res?.turn?.id || '';
+              })
+              .catch((err) => done(err));
+          });
+          if (text) return text;
+        }
+      } catch {
+        // fall back to one-shot codex exec --ephemeral
+      }
+    }
+
     const outFile = join(this.store.tmpDir, `sum_${randomUUID().slice(0, 10)}.txt`);
     const args = [
       'exec',
@@ -1510,6 +2292,18 @@ export class CodexRunner {
   shutdownAll() {
     for (const [jobId, active] of this.runningJobs.entries()) {
       this._clearColdStartTimer(jobId);
+      if (active.abortFallbackTimer) {
+        clearTimeout(active.abortFallbackTimer);
+        active.abortFallbackTimer = null;
+      }
+      if (active.unsubscribe) {
+        try {
+          active.unsubscribe();
+        } catch {
+          // ignore
+        }
+        active.unsubscribe = null;
+      }
       try {
         active.controller.abort();
       } catch {
@@ -1528,6 +2322,7 @@ export class CodexRunner {
       }
     }
     this.runningJobs.clear();
+    this.appServerPool.shutdownAll();
     try {
       this.store.flush();
     } catch {

@@ -1673,7 +1673,16 @@ export class OpenAiRunner {
           const summary = toolOut.ok
             ? `工具 ${fnName} 完成`
             : `工具 ${fnName} 拦截/报错: ${toolOut.error}`;
-          this.store.appendJobEvent(job, toolOut.ok ? 'tool' : 'error', summary);
+          const rawToolMeta = {
+            itemType: 'openaiToolCall',
+            tool: fnName,
+            ok: Boolean(toolOut.ok),
+            ...(toolOut.exitCode !== undefined ? { exitCode: toolOut.exitCode } : {}),
+            ...(toolOut.error ? { error: String(toolOut.error).slice(0, 600) } : {}),
+            ...(toolOut.stdout ? { stdout: String(toolOut.stdout).slice(0, 2000) } : {}),
+            ...(toolOut.stderr ? { stderr: String(toolOut.stderr).slice(0, 1000) } : {}),
+          };
+          this.store.appendJobEvent(job, toolOut.ok ? 'tool' : 'error', summary, rawToolMeta);
 
           convMessages.push({
             role: 'tool',

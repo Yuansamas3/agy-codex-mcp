@@ -1,13 +1,125 @@
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { CodexRunner } from './codex-runner.mjs';
 import { OpenAiRunner } from './openai-runner.mjs';
 import { CodexQuotaReader } from './quota-reader.mjs';
-import { normalizePathForCompare } from './security.mjs';
+import { normalizePathForCompare, redactSecrets } from './security.mjs';
 import {
   getContentMessageCount,
   getLastContentMessageId,
   hasFreshSessionSummary,
+  readCodexUserDefaults,
 } from './store.mjs';
+
+export const VALID_TRACE_KINDS = [
+  'system',
+  'reasoning',
+  'command',
+  'file',
+  'tool',
+  'message',
+  'error',
+];
+
+function formatTraceDetail(raw, redact) {
+  if (!raw || typeof raw !== 'object') return undefined;
+
+  // 1. Codex app-server normalized raw shapes
+  if (raw.itemType === 'commandExecution') {
+    const out = typeof raw.output === 'string' ? redact(raw.output.slice(0, 3000)) : undefined;
+    return {
+      phase: raw.phase || undefined,
+      command: raw.command ? redact(String(raw.command).slice(0, 600)) : undefined,
+      cwd: raw.cwd ? redact(String(raw.cwd).slice(0, 260)) : undefined,
+      exitCode: raw.exitCode ?? undefined,
+      durationMs: raw.durationMs ?? undefined,
+      status: raw.status || undefined,
+      output: out || undefined,
+      outputTruncated: raw.outputTruncated || undefined,
+    };
+  }
+  if (raw.itemType === 'fileChange' && Array.isArray(raw.changes)) {
+    return {
+      status: raw.status || undefined,
+      changes: raw.changes.slice(0, 20).map((c) => ({
+        path: redact(String(c?.path || '')),
+        kind: String(c?.kind || 'edit'),
+        movePath: c?.movePath ? redact(String(c.movePath)) : undefined,
+        diff: c?.diff ? redact(String(c.diff).slice(0, 1500)) : undefined,
+      })),
+    };
+  }
+  if (raw.itemType === 'mcpToolCall' || raw.itemType === 'dynamicToolCall') {
+    return {
+      phase: raw.phase || undefined,
+      tool: raw.tool ? redact(String(raw.tool)) : undefined,
+      server: raw.server ? redact(String(raw.server)) : undefined,
+      status: raw.status || undefined,
+      durationMs: raw.durationMs ?? undefined,
+      error: raw.error ? redact(String(raw.error).slice(0, 600)) : undefined,
+    };
+  }
+  if (raw.itemType === 'webSearch') {
+    return { query: raw.query ? redact(String(raw.query).slice(0, 300)) : undefined };
+  }
+  if (raw.itemType === 'reasoning' && raw.summary) {
+    return { summary: redact(String(raw.summary).slice(0, 1500)) };
+  }
+  if (raw.itemType === 'agentMessage' && raw.text) {
+    return {
+      phase: raw.phase || undefined,
+      text: redact(String(raw.text).slice(0, 3000)),
+    };
+  }
+  if (raw.itemType === 'openaiToolCall') {
+    return {
+      tool: raw.tool ? redact(String(raw.tool)) : undefined,
+      ok: Boolean(raw.ok),
+      exitCode: raw.exitCode ?? undefined,
+      error: raw.error ? redact(String(raw.error).slice(0, 600)) : undefined,
+      stdout: raw.stdout ? redact(String(raw.stdout).slice(0, 2000)) : undefined,
+      stderr: raw.stderr ? redact(String(raw.stderr).slice(0, 1000)) : undefined,
+    };
+  }
+
+  // 2. Legacy `codex exec --json` raw event shapes
+  const item = raw.item && typeof raw.item === 'object' ? raw.item : null;
+  if (item) {
+    if (item.type === 'command_execution') {
+      const out = item.aggregated_output ?? item.output ?? '';
+      return {
+        command: item.command ? redact(String(item.command).slice(0, 600)) : undefined,
+        exitCode: item.exit_code ?? item.exitCode ?? undefined,
+        output: out ? redact(String(out).slice(0, 3000)) : undefined,
+      };
+    }
+    if (item.type === 'file_change' && Array.isArray(item.changes)) {
+      return {
+        changes: item.changes.slice(0, 20).map((c) => ({
+          path: redact(String(c?.path || '')),
+          kind: typeof c?.kind === 'string' ? c.kind : String(c?.kind?.type || 'edit'),
+          diff: c?.diff ? redact(String(c.diff).slice(0, 1500)) : undefined,
+        })),
+      };
+    }
+    if (item.type === 'reasoning' && typeof item.text === 'string' && item.text.trim()) {
+      return { summary: redact(item.text.slice(0, 1500)) };
+    }
+    if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+      return { text: redact(item.text.slice(0, 3000)) };
+    }
+  }
+
+  if (raw.additionalDetails || typeof raw.willRetry === 'boolean') {
+    return {
+      willRetry: typeof raw.willRetry === 'boolean' ? raw.willRetry : undefined,
+      additionalDetails: raw.additionalDetails
+        ? redact(String(raw.additionalDetails).slice(0, 600))
+        : undefined,
+    };
+  }
+  return undefined;
+}
 
 export class RunnerHub {
   constructor(store, { sessionsDir = '' } = {}) {
@@ -15,6 +127,8 @@ export class RunnerHub {
     this.compressingSessions = new Set();
     this.quotaReader = new CodexQuotaReader({ sessionsDir });
     this.codex = new CodexRunner(store, this.quotaReader);
+    this.store.onBeforeRemoveShadowDir = (dirPath) =>
+      this.codex.appServerPool.releaseDirectoryLock(dirPath);
     if (!sessionsDir) {
       this.quotaReader.setCodexBinResolver(async () => {
         const fast = this.codex.getCodexBinaryFast();
@@ -22,10 +136,138 @@ export class RunnerHub {
         const refreshed = await this.codex.refreshCodexBinaryAsync();
         return refreshed?.path || '';
       });
+      this.quotaReader.setLiveRateLimitsReader(() => this.codex.readLiveRateLimitsAsync());
     }
     this.openai = new OpenAiRunner(store);
-    // Non-blocking warm-up so live/local quota snapshot is ready on first panel open
-    this.quotaReader.getQuota().catch(() => {});
+    // Non-blocking warm-up so live/local quota snapshot (and persistent app-server model list) is ready on first panel open
+    this.quotaReader
+      .getQuota()
+      .then(() => {
+        if (!sessionsDir) {
+          return this.codex.refreshLiveModelsAsync();
+        }
+      })
+      .catch(() => {});
+  }
+
+  getAvailableModelsFast() {
+    const defaults = readCodexUserDefaults();
+    const live = this.codex.getLiveModelsFast();
+    if (!live?.models?.length) {
+      return {
+        models: defaults.models,
+        modelReasoningLevels: defaults.modelReasoningLevels,
+        modelContextWindows: defaults.modelContextWindows,
+        source: 'local-cache',
+      };
+    }
+    const mergedModels = Array.from(new Set([...live.models, ...defaults.models]));
+    const mergedLevels = {
+      ...defaults.modelReasoningLevels,
+      ...(live.modelReasoningLevels || {}),
+    };
+    return {
+      models: mergedModels,
+      modelReasoningLevels: mergedLevels,
+      modelContextWindows: defaults.modelContextWindows,
+      source: 'app-server',
+    };
+  }
+
+  getJobTrace(jobId, { types = [], offset = 0, limit = 30 } = {}) {
+    const id = String(jobId || '').trim();
+    const job = this.store.getJob(id);
+    if (!job) {
+      return { ok: false, error: `未找到任务: ${id}` };
+    }
+
+    const secrets = this.store.getKnownSecrets();
+    const redact = (s) => redactSecrets(String(s || ''), secrets);
+
+    let rawRecords = [];
+    if (/^[a-zA-Z0-9_-]+$/.test(job.id)) {
+      const logFile = join(this.store.jobsLogDir, `${job.id}.jsonl`);
+      if (existsSync(logFile)) {
+        try {
+          const content = readFileSync(logFile, 'utf8');
+          const lines = content.split(/\r?\n/);
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const parsed = JSON.parse(trimmed);
+              if (parsed && typeof parsed === 'object') {
+                rawRecords.push(parsed);
+              }
+            } catch {
+              // skip malformed line
+            }
+          }
+        } catch {
+          rawRecords = [];
+        }
+      }
+    }
+
+    if (rawRecords.length === 0 && Array.isArray(job.events)) {
+      rawRecords = job.events.map((ev) => ({
+        ts: ev.ts,
+        kind: ev.kind,
+        text: ev.text,
+        raw: null,
+      }));
+    }
+
+    const allItems = rawRecords.map((rec, index) => {
+      const detail = formatTraceDetail(rec.raw, redact);
+      const item = {
+        index,
+        ts: Number(rec.ts) || 0,
+        kind: String(rec.kind || 'system'),
+        text: redact(rec.text || ''),
+      };
+      if (detail && Object.values(detail).some((v) => v !== undefined)) {
+        item.detail = detail;
+      }
+      return item;
+    });
+
+    const allowedTypes = Array.isArray(types)
+      ? Array.from(
+          new Set(
+            types
+              .map((t) => String(t || '').trim().toLowerCase())
+              .filter((t) => VALID_TRACE_KINDS.includes(t))
+          )
+        )
+      : [];
+    const filtered =
+      allowedTypes.length > 0
+        ? allItems.filter((it) => allowedTypes.includes(it.kind))
+        : allItems;
+
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const safeLimit = Math.min(Math.max(1, Math.floor(Number(limit) || 30)), 100);
+    const page = filtered.slice(safeOffset, safeOffset + safeLimit);
+    const hasMore = safeOffset + page.length < filtered.length;
+
+    return {
+      ok: true,
+      jobId: job.id,
+      sessionId: job.sessionId,
+      personaName: job.personaName,
+      provider: job.provider || 'codex-cli',
+      transport: job.transport || (job.provider === 'openai-compatible' ? 'http-sse' : 'exec'),
+      status: job.status,
+      total: allItems.length,
+      filteredTotal: filtered.length,
+      types: allowedTypes,
+      offset: safeOffset,
+      limit: safeLimit,
+      nextOffset: hasMore ? safeOffset + page.length : null,
+      hasMore,
+      items: page,
+    };
   }
 
   async getQuotaAsync({ force = false } = {}) {

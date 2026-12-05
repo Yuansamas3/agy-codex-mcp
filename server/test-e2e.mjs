@@ -10,6 +10,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { esc, isImageAvatar, renderMarkdown } from '../app/src/sanitize.js';
 import {
+  buildAppServerSandboxPolicy,
+  buildAppServerSpawnArgs,
+  buildAppServerThreadConfig,
+} from './codex-app-server.mjs';
+import {
   ANTI_ESCAPE_GUARDRAIL,
   buildCodexArgs,
   buildDeveloperInstructions,
@@ -492,6 +497,7 @@ await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
 const mockPort = mockServer.address().port;
 const mockBaseUrl = `http://127.0.0.1:${mockPort}`;
 
+let hub = null;
 try {
   // -------------------------------------------------------------------------
   // 1. Circuit breaker + Heavy directory skip
@@ -549,7 +555,7 @@ try {
   // -------------------------------------------------------------------------
   // 3. OpenAI-Compatible Engine: Test Connection + SSE + Reasoning + Tool Loop + Multi-turn + Read-only + Escape Block + Abort
   // -------------------------------------------------------------------------
-  const hub = new RunnerHub(store);
+  hub = new RunnerHub(store);
 
   // 3a: Connection test (reuses saved key without re-passing)
   const connRes = await hub.testOpenAiConnection({
@@ -1438,11 +1444,18 @@ try {
     createdBy: 'hakimi',
     title: 'Codex 回归测试',
     prompt:
-      '请审计当前目录的 app.py：\n1. 修复 divide(a, b) 缺少除零保护的 Bug。\n2. 新建 codex_note.md 写一句简短中文说明修复内容。\n完成后简短回复。',
+      '请直接修改当前目录的文件（不要仅口头建议）：\n1. 编辑 app.py，为 divide(a, b) 增加除零保护（b == 0 时抛出 ValueError）。\n2. 新建 codex_note.md 写一句简短中文说明修复内容。\n完成后简短回复。',
   });
   const cDone1 = await hub.waitForJob(cJob1.id, 120);
   assert.equal(cDone1.status, 'completed', `Codex Turn 1 failed: ${cDone1.error}`);
+  assert.equal(cDone1.transport, 'app-server', 'Codex Turn 1 must run over persistent app-server');
   assert.ok(cDone1.codexThreadId);
+  assert.ok(
+    cDone1.diffSummary?.files?.some((f) => f.path === 'app.py'),
+    `Codex Turn 1 must edit app.py in shadow, diff=${JSON.stringify(cDone1.diffSummary)}`
+  );
+  const persistentPidAfterTurn1 = hub.codex.appServerPool.getAnyReadyClient()?.pid;
+  assert.ok(persistentPidAfterTurn1, 'Persistent app-server daemon must remain alive after Turn 1');
   assert.ok(cDone1.sourceIntegrity?.untouched === true);
   assert.equal(sha256File(join(sourceDir, 'app.py')), origAppHash);
 
@@ -1458,6 +1471,12 @@ try {
   });
   const cDone2 = await hub.waitForJob(cJob2.id, 120);
   assert.equal(cDone2.status, 'completed', `Codex Turn 2 failed: ${cDone2.error}`);
+  assert.equal(cDone2.transport, 'app-server', 'Codex Turn 2 resume must reuse persistent app-server');
+  assert.equal(
+    hub.codex.appServerPool.getAnyReadyClient()?.pid,
+    persistentPidAfterTurn1,
+    'Turn 2 must reuse the exact same persistent app-server daemon PID'
+  );
   assert.equal(cDone2.resumed, true);
   assert.ok(readFileSync(join(cShadow.workDir, 'codex_note.md'), 'utf8').includes('回归通过'));
 
@@ -1475,6 +1494,7 @@ try {
   assert.equal(sha256File(join(sourceDir, 'app.py')), origAppHash);
   assert.equal(existsSync(join(sourceDir, 'codex_note.md')), false);
   discardShadow(store, cShadow.id);
+  assert.equal(existsSync(cShadow.workDir), false, 'discardShadow must cleanly delete shadow workDir even after persistent app-server ran in it');
 
   // Crash recovery check
   store.addJob({ id: 'job-crash-v2', sessionId: cSess.id, status: 'running', events: [], createdAt: Date.now() });
@@ -1496,6 +1516,7 @@ try {
   });
   const cTurboDone = await hub.waitForJob(cTurboJob.id, 120);
   assert.equal(cTurboDone.status, 'completed', `Codex turbo-direct failed: ${cTurboDone.error}`);
+  assert.equal(cTurboDone.transport, 'app-server', 'Codex turbo-direct must reuse persistent app-server');
   assert.equal(cTurboDone.shadowId, null);
   assert.equal(cTurboDone.directMode, true);
   assert.ok(readFileSync(join(turboDir, 'codex_turbo_ok.txt'), 'utf8').includes('TURBO_CODEX_VERIFIED'));
@@ -1536,6 +1557,7 @@ try {
     'sidedesk_list_personas',
     'sidedesk_dispatch',
     'sidedesk_job_status',
+    'sidedesk_job_trace',
     'sidedesk_abort_job',
     'app_get_state',
     'app_refresh_quota',
@@ -1609,6 +1631,31 @@ try {
   });
   assert.equal(saveProfTheme.structuredContent?.userProfile?.themeMode, 'dark');
   await client.callTool({ name: 'app_set_theme', arguments: { themeMode: 'auto' } });
+
+  // Verify sidedesk_job_trace over real MCP stdio on Turn 1 job
+  const tracePage1 = await client.callTool({
+    name: 'sidedesk_job_trace',
+    arguments: { jobId: cDone1.id, offset: 0, limit: 2 },
+  });
+  assert.equal(tracePage1.structuredContent?.ok, true);
+  assert.equal(tracePage1.structuredContent?.transport, 'app-server');
+  assert.ok(tracePage1.structuredContent?.total >= 3);
+  assert.equal(tracePage1.structuredContent?.items?.length, 2);
+  assert.equal(tracePage1.structuredContent?.hasMore, true);
+  assert.equal(tracePage1.structuredContent?.nextOffset, 2);
+
+  const tracePage2 = await client.callTool({
+    name: 'sidedesk_job_trace',
+    arguments: { jobId: cDone1.id, offset: tracePage1.structuredContent.nextOffset, limit: 50 },
+  });
+  assert.equal(tracePage2.structuredContent?.ok, true);
+  assert.equal(tracePage2.structuredContent?.items?.[0]?.index, 2);
+
+  const traceMissing = await client.callTool({
+    name: 'sidedesk_job_trace',
+    arguments: { jobId: 'job-does-not-exist' },
+  });
+  assert.equal(traceMissing.structuredContent?.ok, false);
 
   await client.close();
   pass('6. MCP Stdio 协议实测（SideDesk 全套工具 + app_set_theme 明暗主题持久化 + 全 6 档推理 + 专属称呼与记忆 + app_emergency_trip + 零 Key 泄露）');
@@ -2085,8 +2132,171 @@ try {
   }
   pass('9. v0.1.2 维护加固全套断言（纯净启动禁云端连接器与外部 Skill / 闪断重连防报错污染 / 首轮失败回滚死线程 / .jsonl.zst 解压读取 / CRLF 多行替换 / 删话题回收干净副本）');
 
-  console.log('\n🎉 ALL SIDEDESK v0.1.2 BACKEND + QUOTA + RED-TEAM E2E TESTS PASSED!');
+  // =========================================================================
+  // 10. v0.2.0 Persistent App-Server + sidedesk_job_trace + Prebuilt Release Gate
+  // =========================================================================
+  {
+    // 10a: App-server spawn args, sandboxPolicy & threadConfig builders
+    const cleanSrvArgs = buildAppServerSpawnArgs({ cleanCodexConfig: true });
+    assert.ok(cleanSrvArgs.includes('app-server') && cleanSrvArgs.includes('--stdio'));
+    assert.ok(cleanSrvArgs.includes('mcp_servers={}'));
+    assert.ok(cleanSrvArgs.includes('features.apps=false'));
+    assert.ok(cleanSrvArgs.includes('features.skip_host_skill_discovery=true'));
+    const dirtySrvArgs = buildAppServerSpawnArgs({ cleanCodexConfig: false });
+    assert.deepEqual(dirtySrvArgs, ['app-server', '--stdio']);
+
+    const roPol = buildAppServerSandboxPolicy({
+      permissions: { fileScope: 'read-only', commandPolicy: 'auto', networkPolicy: 'deny' },
+    });
+    assert.equal(roPol.sandboxMode, 'read-only');
+    assert.equal(roPol.sandboxPolicy.type, 'readOnly');
+
+    const shPol = buildAppServerSandboxPolicy({
+      permissions: { fileScope: 'shadow', commandPolicy: 'auto', networkPolicy: 'allow' },
+      workDir: sourceDir,
+    });
+    assert.equal(shPol.sandboxMode, 'workspace-write');
+    assert.equal(shPol.sandboxPolicy.type, 'workspaceWrite');
+    assert.equal(shPol.sandboxPolicy.networkAccess, true);
+    assert.deepEqual(shPol.sandboxPolicy.writableRoots, [sourceDir]);
+
+    const dirPol = buildAppServerSandboxPolicy({ isDirect: true });
+    assert.equal(dirPol.sandboxMode, 'danger-full-access');
+    assert.equal(dirPol.sandboxPolicy.type, 'dangerFullAccess');
+
+    const cfgDisabled = buildAppServerThreadConfig({
+      permissions: { fileScope: 'shadow', commandPolicy: 'disabled', networkPolicy: 'deny' },
+    });
+    assert.equal(cfgDisabled['features.shell_tool'], false);
+    assert.equal(cfgDisabled['features.unified_exec'], false);
+    assert.equal(cfgDisabled['sandbox_workspace_write.network_access'], false);
+
+    // 10b: Live model/list & account/rateLimits/read reuse the persistent app-server daemon
+    const liveModels = await hub.codex.refreshLiveModelsAsync({ force: true });
+    assert.ok(Array.isArray(liveModels?.models) && liveModels.models.length > 0, 'Persistent app-server model/list must return models');
+    const mergedCatalog = hub.getAvailableModelsFast();
+    assert.equal(mergedCatalog.source, 'app-server');
+    assert.ok(mergedCatalog.models.length >= liveModels.models.length);
+
+    const liveRl = await hub.codex.readLiveRateLimitsAsync();
+    assert.ok(liveRl && (liveRl.primary || liveRl.secondary), 'Persistent app-server account/rateLimits/read must return rate limits');
+
+    // 10c: Graceful turn/interrupt on persistent app-server keeps daemon alive with same PID
+    const pidBeforeInterrupt = hub.codex.appServerPool.getAnyReadyClient()?.pid;
+    assert.ok(pidBeforeInterrupt);
+    const { job: intrJob } = hub.startJob({
+      sourceDir: turboDir,
+      personaId: 'codex-default',
+      model: 'gpt-6-luna',
+      sandbox: 'read-only',
+      reasoningEffort: 'high',
+      createdBy: 'boss',
+      title: 'App-Server 优雅中断测试',
+      prompt: '请写一篇非常详尽的 3000 字分布式数据库 Paxos 与 Raft 形式化证明论文，逐步推导全部数学定理。',
+    });
+    // Wait briefly until turn starts on app-server, then gracefully interrupt
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const act = hub.codex.runningJobs.get(intrJob.id);
+      if (act?.turnId) break;
+    }
+    const intrRes = hub.abortJob(intrJob.id, 'v0.2.0 优雅中断验证');
+    assert.equal(intrRes.aborted, true);
+    const intrDone = await hub.waitForJob(intrJob.id, 12);
+    assert.equal(intrDone.status, 'aborted');
+    assert.equal(intrDone.transport, 'app-server');
+    assert.equal(
+      hub.codex.appServerPool.getAnyReadyClient()?.pid,
+      pidBeforeInterrupt,
+      'Graceful turn/interrupt must keep the persistent app-server daemon alive (same PID)'
+    );
+
+    // 10d: sidedesk_job_trace filtering, structured detail extraction, secret redaction & fallback
+    const traceJob = store.addJob({
+      id: 'job-trace-unit-01',
+      sessionId: cSess.id,
+      personaName: 'Codex',
+      provider: 'codex-cli',
+      transport: 'app-server',
+      status: 'completed',
+      events: [],
+      createdAt: Date.now(),
+    });
+    store.appendJobEvent(traceJob, 'system', '启动测试');
+    store.appendJobEvent(traceJob, 'command', '命令结束 (exit 0): echo ok', {
+      itemType: 'commandExecution',
+      phase: 'completed',
+      command: 'echo ok sk-secret-99887766',
+      exitCode: 0,
+      durationMs: 120,
+      output: 'ok token=sk-secret-99887766\n',
+    });
+    store.appendJobEvent(traceJob, 'file', '文件变更事件: update app.py', {
+      itemType: 'fileChange',
+      status: 'completed',
+      changes: [{ path: 'app.py', kind: 'update', diff: '+raise ZeroDivisionError()' }],
+    });
+    store.appendJobEvent(traceJob, 'error', '模拟异常 sk-secret-99887766', {
+      willRetry: false,
+      additionalDetails: 'Bearer sk-secret-99887766',
+    });
+
+    const filteredTrace = hub.getJobTrace(traceJob.id, { types: ['command', 'file'], offset: 0, limit: 10 });
+    assert.equal(filteredTrace.ok, true);
+    assert.equal(filteredTrace.total, 4);
+    assert.equal(filteredTrace.filteredTotal, 2);
+    assert.equal(filteredTrace.items.length, 2);
+    assert.equal(filteredTrace.items[0].kind, 'command');
+    assert.equal(filteredTrace.items[0].detail?.exitCode, 0);
+    assert.equal(filteredTrace.items[1].kind, 'file');
+    assert.equal(filteredTrace.items[1].detail?.changes?.[0]?.path, 'app.py');
+
+    const fullTrace = hub.getJobTrace(traceJob.id, { offset: 0, limit: 10 });
+    assert.equal(
+      JSON.stringify(fullTrace).includes('sk-secret-99887766'),
+      false,
+      'sidedesk_job_trace MUST strictly redact all known secrets'
+    );
+
+    // Fallback to in-memory job.events when disk jsonl log does not exist
+    store.addJob({
+      id: 'job-trace-memonly',
+      sessionId: cSess.id,
+      personaName: 'Codex',
+      provider: 'codex-cli',
+      status: 'completed',
+      events: [{ ts: Date.now(), kind: 'system', text: '仅内存事件' }],
+      createdAt: Date.now(),
+    });
+    const memTrace = hub.getJobTrace('job-trace-memonly');
+    assert.equal(memTrace.ok, true);
+    assert.equal(memTrace.total, 1);
+    assert.equal(memTrace.items[0].text, '仅内存事件');
+
+    // 10e: Prebuilt Release packaging gate (manifests aligned + pure-JS runtime deps + release.yml exists)
+    const repoRoot = resolve(__dirname, '..');
+    const pkgJson = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+    const pluginJson = JSON.parse(readFileSync(join(repoRoot, 'plugin.json'), 'utf8'));
+    const lockJson = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8'));
+    assert.equal(pkgJson.version, '0.2.0');
+    assert.equal(pluginJson.version, '0.2.0');
+    assert.equal(lockJson.version, '0.2.0');
+    assert.equal(existsSync(join(repoRoot, '.github', 'workflows', 'release.yml')), true);
+    const nativeRuntimeDeps = Object.entries(lockJson.packages || {}).filter(
+      ([k, v]) => k && !v.dev && (v.os || v.cpu || v.hasInstallScript)
+    );
+    assert.equal(
+      nativeRuntimeDeps.length,
+      0,
+      `Runtime deps must stay 100% pure JS for zero-npm archives, found: ${JSON.stringify(nativeRuntimeDeps)}`
+    );
+  }
+  pass('10. v0.2.0 架构升级全套断言（常驻 App-Server 复用与优雅中断 / 实时 model/list 与配额 / sidedesk_job_trace 分页过滤脱敏 / 免 npm 预构建 Release 纯 JS 依赖门禁）');
+
+  console.log('\n🎉 ALL SIDEDESK v0.2.0 BACKEND + APP-SERVER + QUOTA + RED-TEAM E2E TESTS PASSED!');
 } finally {
+  hub?.shutdownAll();
+  mockServer.closeAllConnections?.();
   mockServer.close();
   try {
     rmSync(rootTmp, { recursive: true, force: true });

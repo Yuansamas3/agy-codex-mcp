@@ -10,7 +10,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { RunnerHub } from './runner-hub.mjs';
+import { RunnerHub, VALID_TRACE_KINDS } from './runner-hub.mjs';
 import { getAutoNodeDir, redactSecrets } from './security.mjs';
 import {
   applyShadowToSource,
@@ -24,7 +24,6 @@ import {
   hasFreshSessionSummary,
   normalizeContextUsage,
   normalizeContextWindow,
-  readCodexUserDefaults,
   sanitizePersonaForApp,
   sanitizePersonaForModel,
   SideDeskStore,
@@ -78,6 +77,7 @@ function summarizeJobForModel(job) {
     personaId: job.personaId,
     personaName: job.personaName,
     provider: job.provider || 'codex-cli',
+    transport: job.transport || (job.provider === 'openai-compatible' ? 'http-sse' : undefined),
     shadowId: job.shadowId,
     sourceDir: job.sourceDir,
     status: job.status,
@@ -119,7 +119,7 @@ function sanitizeSessionForApp(s, contextUsageOverride = undefined) {
 
 async function buildCompactStateForApp(activeSessionId = '', personaId = '') {
   const bin = hub.getCodexBinaryFast();
-  const defaults = readCodexUserDefaults();
+  const modelCatalog = hub.getAvailableModelsFast();
   const quotaPromise = hub.getQuotaAsync();
   const pendingShadows = store.state.shadows
     .filter((s) => s.status !== 'discarded' && s.hasChanges)
@@ -288,8 +288,8 @@ async function buildCompactStateForApp(activeSessionId = '', personaId = '') {
     defaultPermissions: store.getDefaultPermissions(),
     extraPath: store.getExtraPath(),
     autoNodeDir: getAutoNodeDir(),
-    availableModels: defaults.models,
-    modelReasoningLevels: defaults.modelReasoningLevels,
+    availableModels: modelCatalog.models,
+    modelReasoningLevels: modelCatalog.modelReasoningLevels,
     personas: store.listPersonas().map(sanitizePersonaForApp),
     sessions,
     activeSession: sanitizeSessionForApp(selectedSession, activeContextUsage),
@@ -330,7 +330,7 @@ const PermissionsSchema = z
 
 const server = new McpServer({
   name: 'sidedesk',
-  version: '0.1.2',
+  version: '0.2.0',
 });
 
 // 1. Register MCP App HTML resource
@@ -400,14 +400,14 @@ server.registerTool(
   },
   async () => {
     const bin = hub.getCodexBinaryFast();
-    const defaults = readCodexUserDefaults();
+    const modelCatalog = hub.getAvailableModelsFast();
     return jsonResult({
       ok: true,
       codexAvailable: Boolean(bin.path),
       codexVersion: bin.version,
       codexChecking: Boolean(bin.checking),
-      availableModels: defaults.models,
-      modelReasoningLevels: defaults.modelReasoningLevels,
+      availableModels: modelCatalog.models,
+      modelReasoningLevels: modelCatalog.modelReasoningLevels,
       personas: store.listPersonas().map(sanitizePersonaForModel),
     });
   }
@@ -489,6 +489,36 @@ server.registerTool(
       ok: job.status !== 'failed',
       ...summarizeJobForModel(job),
     });
+  }
+);
+
+server.registerTool(
+  'sidedesk_job_trace',
+  {
+    title: '按需分页查看副席任务执行轨迹',
+    description:
+      '按需分页检索指定 jobId 的底层执行轨迹（包含命令执行及退出码/截断输出、文件变更摘要、工具调用、思考摘要与报错详情），默认不污染主对话上下文，所有字段均已脱敏。',
+    inputSchema: {
+      jobId: z.string().describe('sidedesk_dispatch 返回的 jobId'),
+      types: z
+        .array(z.enum(VALID_TRACE_KINDS))
+        .optional()
+        .describe(
+          '可选：按事件类型过滤，支持 command / file / tool / reasoning / error / message / system；不传则返回全部类型'
+        ),
+      offset: z.number().int().min(0).optional().describe('可选：分页起始偏移（默认 0）'),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe('可选：单页返回条数（默认 30，上限 100）'),
+    },
+  },
+  async ({ jobId, types = [], offset = 0, limit = 30 }) => {
+    const trace = hub.getJobTrace(jobId, { types, offset, limit });
+    return jsonResult(trace);
   }
 );
 
@@ -1264,12 +1294,22 @@ registerAppTool(
   }
 );
 
+let shuttingDown = false;
 function onExit() {
-  hub.shutdownAll();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    hub.shutdownAll();
+  } catch {
+    // ignore
+  }
   process.exit(0);
 }
 process.on('SIGINT', onExit);
 process.on('SIGTERM', onExit);
+process.stdin.on('end', onExit);
+process.stdin.on('close', onExit);
 
 const transport = new StdioServerTransport();
+transport.onclose = onExit;
 await server.connect(transport);

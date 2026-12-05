@@ -645,7 +645,14 @@ export class SideDeskStore {
         label: '影子存储目录',
       });
       if (checked.exists) {
-        rmSync(checked.absPath, { recursive: true, force: true });
+        if (typeof this.onBeforeRemoveShadowDir === 'function') {
+          try {
+            this.onBeforeRemoveShadowDir(checked.absPath);
+          } catch {
+            // ignore hook error
+          }
+        }
+        rmSync(checked.absPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
       }
     } catch {
       // ignore cleanup error

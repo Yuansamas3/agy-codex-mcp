@@ -1186,7 +1186,22 @@ export function discardShadow(store, shadowId) {
     label: '影子存储目录',
   });
   if (checkedRoot.exists) {
-    rmSync(checkedRoot.absPath, { recursive: true, force: true });
+    if (typeof store.onBeforeRemoveShadowDir === 'function') {
+      try {
+        store.onBeforeRemoveShadowDir(checkedRoot.absPath);
+      } catch {
+        // ignore pre-remove hook error
+      }
+    }
+    try {
+      rmSync(checkedRoot.absPath, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    } catch (err) {
+      if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY')) {
+        // Another concurrent task may still hold an open handle; mark discarded and let startup GC sweep it
+      } else {
+        throw err;
+      }
+    }
   }
   shadow.status = 'discarded';
   shadow.hasChanges = false;

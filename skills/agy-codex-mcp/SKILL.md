@@ -17,7 +17,7 @@ description: >-
 # SideDesk · 副席 操作指南
 
 本插件通过 MCP Server `agy-codex-mcp_sidedesk` 在 Antigravity 右侧 `aux_pane` 提供双引擎副席工坊，支持：
-- **本机 Codex CLI**（动态探测商店版 `codex.exe`，异步预热缓存 0ms 响应，45s 冷启动超时看门狗）
+- **本机 Codex CLI**（优先复用常驻 `codex app-server --stdio` JSON-RPC 守护进程实现零冷启动连续对话、原生 `turn/interrupt` 优雅中止与实时配额/模型目录同步，不支持时自动回退至 `codex exec`；45s 冷启动超时看门狗）
 - **通用 OpenAI 兼容 HTTP API**（DeepSeek / OpenRouter / Ollama / LM Studio 等，支持 SSE 流式思考链 `reasoning_content` 与工具调用循环）
 
 支持三组直观权限开关（文件范围 `read-only` / `shadow` / `direct`、执行命令 `auto` / `disabled`、联网 `allow` / `deny`），对外兼容三档 MCP `sandbox` 快捷模式：
@@ -34,8 +34,9 @@ description: >-
 3. **`sidedesk_dispatch`**：向指定人物卡派单（自动按人物卡 `provider` 路由至 Codex CLI 或 OpenAI 兼容 API）。
    - 必填：`sourceDir`（目标工程目录绝对路径）、`prompt`（自包含指令与验收标准）。
    - 可选：`personaId`（默认第一张卡 `codex-default`）、`sessionId`（续聊同一上下文）、`sandbox`（`read-only` / `workspace-write` / `turbo-direct`）、`model`、`reasoningEffort`（仅 Codex CLI 生效）、`title`、`waitSeconds`（默认 `0` 瞬时返回 `jobId`；短任务可设 `30`~`90`）。
-4. **`sidedesk_job_status`**：按 `jobId` 查询实时阶段（`准备隔离副本` / `启动引擎` / `思考与执行中` / `汇总红绿 Diff` / `汇总工作区变动`）、改动摘要（`diffSummary` 或 `directSummary`）、`sourceIntegrity` 与最终回复（支持 `waitSeconds` 最多 120s）。
-5. **`sidedesk_abort_job`**：按 `jobId` 立即中止运行中的 Codex 进程树、OpenAI API 流式请求或 `run_command` 子进程树（状态标为 `aborted`，绝不自动重发）。
+4. **`sidedesk_job_status`**：按 `jobId` 查询实时阶段（`准备隔离副本` / `启动引擎` / `思考与执行中` / `汇总红绿 Diff` / `汇总工作区变动`）、底层传输方式（`transport`：`app-server` / `exec` / `http-sse`）、改动摘要（`diffSummary` 或 `directSummary`）、`sourceIntegrity` 与最终回复（支持 `waitSeconds` 最多 120s）。
+5. **`sidedesk_job_trace`**：按需分页检索指定 `jobId` 的完整底层执行轨迹（支持按 `types` 过滤 `command` / `file` / `tool` / `reasoning` / `error` / `message` / `system`，含命令退出码、截断输出与文件变更摘要；默认不占用主对话上下文，所有字段均已脱敏）。
+6. **`sidedesk_abort_job`**：按 `jobId` 立即中止运行中的任务（Codex 常驻模式优先发原生 `turn/interrupt` 优雅中断并配超时强杀兜底；`exec` / OpenAI API 立即终止进程树与流式请求；状态标为 `aborted`，绝不自动重发）。
 
 ## 协作与安全纪律
 

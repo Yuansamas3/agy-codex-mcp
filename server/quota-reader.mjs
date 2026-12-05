@@ -546,6 +546,7 @@ export class CodexQuotaReader {
     threadTtlMs = 8_000,
     tailBytes = DEFAULT_TAIL_BYTES,
     getCodexBinPath = null,
+    readLiveRateLimits = null,
   } = {}) {
     this.sessionsDir = sessionsDir || getDefaultCodexSessionsDir();
     this.quotaTtlMs = quotaTtlMs;
@@ -553,6 +554,7 @@ export class CodexQuotaReader {
     this.threadTtlMs = threadTtlMs;
     this.tailBytes = tailBytes;
     this._binResolver = typeof getCodexBinPath === 'function' ? getCodexBinPath : null;
+    this._liveReader = typeof readLiveRateLimits === 'function' ? readLiveRateLimits : null;
 
     this._quotaCache = null;
     this._quotaFetchedAt = 0;
@@ -566,6 +568,23 @@ export class CodexQuotaReader {
 
   setCodexBinResolver(fn) {
     this._binResolver = typeof fn === 'function' ? fn : null;
+  }
+
+  setLiveRateLimitsReader(fn) {
+    this._liveReader = typeof fn === 'function' ? fn : null;
+  }
+
+  updateLiveRateLimits(rawRl) {
+    if (!rawRl || typeof rawRl !== 'object') return null;
+    const now = Date.now();
+    const normalized = normalizeRateLimits(rawRl, now, now, 'codex-live-rpc');
+    if (normalized?.available) {
+      this._quotaCache = normalized;
+      this._quotaFetchedAt = now;
+      this._lastLiveAt = now;
+      return normalized;
+    }
+    return null;
   }
 
   getQuotaFast() {
@@ -592,22 +611,31 @@ export class CodexQuotaReader {
 
     const run = (async () => {
       try {
-        // 1. Live 0-token OpenAI server query via `codex app-server -> account/rateLimits/read`
+        // 1. Live 0-token OpenAI server query via persistent `codex app-server` (fallback to one-shot RPC)
         //    Triggered on initial load, every `liveTtlMs` (3m), or whenever user clicks Refresh (`forceLive`).
         const shouldQueryLive =
-          Boolean(this._binResolver) &&
+          (Boolean(this._liveReader) || Boolean(this._binResolver)) &&
           (forceLive || !this._lastLiveAt || Date.now() - this._lastLiveAt >= this.liveTtlMs);
         if (shouldQueryLive) {
           try {
-            const binPath = await this._binResolver();
-            if (binPath) {
-              const liveQuota = await fetchLiveRateLimitsFromAppServerAsync(binPath);
-              if (liveQuota?.available) {
-                this._quotaCache = liveQuota;
-                this._quotaFetchedAt = Date.now();
-                this._lastLiveAt = Date.now();
-                return liveQuota;
+            let liveQuota = null;
+            if (this._liveReader) {
+              const rawRl = await this._liveReader();
+              if (rawRl) {
+                liveQuota = this.updateLiveRateLimits(rawRl);
               }
+            }
+            if (!liveQuota && this._binResolver) {
+              const binPath = await this._binResolver();
+              if (binPath) {
+                liveQuota = await fetchLiveRateLimitsFromAppServerAsync(binPath);
+              }
+            }
+            if (liveQuota?.available) {
+              this._quotaCache = liveQuota;
+              this._quotaFetchedAt = Date.now();
+              this._lastLiveAt = Date.now();
+              return liveQuota;
             }
           } catch {
             // Fall through to local .jsonl snapshot on offline / RPC failure

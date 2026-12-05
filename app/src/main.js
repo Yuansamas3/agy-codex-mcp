@@ -6,7 +6,7 @@ import {
 import { z } from 'zod/v4';
 import { esc, isImageAvatar, renderMarkdown } from './sanitize.js';
 
-const app = new App({ name: 'sidedesk', version: '0.1.2' }, {});
+const app = new App({ name: 'sidedesk', version: '0.2.0' }, {});
 
 const API_PLATFORM_PRESETS = {
   deepseek: {
